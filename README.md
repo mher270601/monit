@@ -1,1 +1,23 @@
 # monit
+
+Automated news monitor: ingests RSS / Telegram channels, classifies (cybersecurity, markets, world),
+cross-verifies with search, writes a short post + image card, asks you for approval in Telegram,
+then publishes to Telegram, X, Facebook and Instagram.
+
+## Setup
+1. Copy `.env.example` to `.env` and fill in keys (a Gemini free key and the Telegram bot are enough to start).
+2. Edit `config.yaml` (sources, thresholds, `publish_to`).
+3. Local test: `pip install -r requirements.txt && python -m app.main once`
+4. Server: `docker compose up -d --build`
+
+To read Telegram channels, set `TELEGRAM_API_ID/HASH`, add channels to `telegram_channels`, and run
+`python -m app.main tg-login` once (`data/` keeps the session).
+
+## Flow
+ingest -> classify -> cluster -> verify (>= N distinct sources, LLM cross-check) -> write -> approval in Telegram -> publish.
+Every post ends with source links. Category 2 adds "Not financial advice." Category 3 always needs manual approval.
+
+## Notes
+- X/Instagram/Facebook accounts as *sources* only work through an RSS bridge (e.g. RSSHub) and are best effort.
+- Instagram publishing needs `PUBLIC_BASE_URL` pointing at port 8080 of the server.
+- Tests: `pytest`
