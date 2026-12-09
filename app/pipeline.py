@@ -1,0 +1,162 @@
+import json
+import logging
+
+from . import bot, publishers
+from .cluster import similarity
+from .config import Config
+from .db import connect, now
+from .images import make_card
+from .ingest.rss import fetch_rss
+from .ingest.telegram import fetch_telegram
+from .llm import LLM
+from .search import corroborate
+
+log = logging.getLogger(__name__)
+SIMILAR = 0.4
+
+CLASSIFY_PROMPT = """You triage news for a channel with three categories:
+1 = cybersecurity, networking, vulnerabilities, hacking, programming
+2 = stocks, investment, markets, money
+3 = world news and wars, including drones and new military technology
+Reject: celebrity/entertainment news, opinion/editorial pieces, pure rumors or speculation,
+ads, listicles, tutorials. Accept credible reports of events, even if unconfirmed.
+Return JSON: {{"relevant": bool, "category": 1|2|3|null}}
+
+Title: {title}
+Text: {text}"""
+
+WRITE_PROMPT = """You are a careful news editor. Verify and write a post for category {cat} ({name}).
+Tone: {tone}.
+
+Our collected sources (title / domain / snippet):
+{sources}
+
+Independent coverage found by search (title / domain):
+{corroboration}
+
+Tasks:
+1. Decide if the core claim is confirmed by multiple independent sources and consistent. {strict}
+2. Write a headline: UNDER 12 WORDS, leading with the most surprising or impactful fact, with concrete
+   numbers and names. No clickbait, no exaggeration, no false urgency. If the story is not firmly
+   confirmed use wording like "reportedly". Plain text only, no emojis, no trailing period.
+3. Write "hook": exactly one sentence explaining why readers should care.
+4. "safe": false if writing the story would require exploit code or step-by-step attack details
+   (the post itself must only describe impact, affected products and mitigations, never how to attack).
+Use ONLY facts from the sources above. Do not invent numbers or names.
+Return JSON: {{"confirmed": bool, "unconfirmed_wording": bool, "confidence": 0..1,
+"headline": str, "hook": str, "safe": bool, "reason": str}}"""
+
+STRICT3 = ("This is war/military news: be very strict. Require reputable, independent outlets and "
+           "consistent details; treat claims from a party to the conflict as unconfirmed.")
+
+
+def ingest(cfg: Config):
+    n = fetch_rss(cfg.rss, cfg.story_ttl_hours)
+    n += fetch_telegram(cfg.telegram_channels, cfg.story_ttl_hours)
+    log.info("ingested %d new items", n)
+
+
+def classify_new(cfg: Config, llm: LLM):
+    with connect() as con:
+        items = con.execute(
+            "SELECT * FROM items WHERE status='new' ORDER BY published DESC LIMIT ?", (cfg.max_items_per_cycle,)
+        ).fetchall()
+    for it in items:
+        try:
+            r = llm.json(CLASSIFY_PROMPT.format(title=it["title"], text=(it["text"] or "")[:1500]))
+        except Exception as e:
+            log.warning("classify failed for item %s: %s", it["id"], e)
+            continue
+        cat = r.get("category")
+        with connect() as con:
+            if not r.get("relevant") or cfg.category_by_id(cat or 0) is None:
+                con.execute("UPDATE items SET status='skipped' WHERE id=?", (it["id"],))
+                continue
+            story_id = _find_or_create_story(con, cfg, it, cat)
+            con.execute("UPDATE items SET status='clustered', story_id=? WHERE id=?", (story_id, it["id"]))
+
+
+def _find_or_create_story(con, cfg: Config, it, cat: int) -> int:
+    cutoff = now() - cfg.story_ttl_hours * 3600
+    for s in con.execute("SELECT id, title FROM stories WHERE category=? AND created>?", (cat, cutoff)):
+        if similarity(s["title"], it["title"]) >= SIMILAR:
+            return s["id"]
+    cur = con.execute("INSERT INTO stories(category,title,created) VALUES(?,?,?)", (cat, it["title"], now()))
+    return cur.lastrowid
+
+
+def _write(llm: LLM, cat, sources_txt: str, corr_txt: str) -> dict | None:
+    prompt = WRITE_PROMPT.format(cat=cat.id, name=cat.name, tone=cat.tone, sources=sources_txt,
+                                 corroboration=corr_txt, strict=STRICT3 if cat.id == 3 else "")
+    for _ in range(2):
+        r = llm.json(prompt)
+        if len((r.get("headline") or "").split()) < 12:
+            return r
+        prompt += "\nYour previous headline was too long. It MUST be under 12 words."
+    return None
+
+
+def verify_stories(cfg: Config, llm: LLM):
+    ttl = cfg.story_ttl_hours * 3600
+    with connect() as con:
+        stories = con.execute("SELECT * FROM stories WHERE status='collecting'").fetchall()
+    for s in stories:
+        cat = cfg.category_by_id(s["category"])
+        if now() - s["created"] > ttl:
+            _set(s["id"], status="expired")
+            continue
+        with connect() as con:
+            items = con.execute("SELECT * FROM items WHERE story_id=?", (s["id"],)).fetchall()
+        corr = corroborate(s["title"])
+        domains = {i["domain"] for i in items} | {c["domain"] for c in corr}
+        if len(domains) < cat.min_sources:
+            continue  # retried next cycle until it expires
+        src_txt = "\n".join(f"- {i['title']} / {i['domain']} / {(i['text'] or '')[:400]}" for i in items[:8])
+        corr_txt = "\n".join(f"- {c['title']} / {c['domain']}" for c in corr[:10]) or "(none)"
+        try:
+            r = _write(llm, cat, src_txt, corr_txt)
+        except Exception as e:
+            log.warning("write failed for story %s: %s", s["id"], e)
+            continue
+        if not r:
+            continue
+        conf = float(r.get("confidence") or 0)
+        if not r.get("safe", False):
+            _set(s["id"], status="rejected", note="unsafe content")
+            continue
+        if not r.get("confirmed") or conf < cat.min_confidence:
+            continue  # may be confirmed later by more coverage
+        urls = list(dict.fromkeys(i["url"] for i in items))[:3]
+        if len(urls) < 2:
+            urls += [c["url"] for c in corr[:1] if c["url"]]
+        image = make_card(s["id"], cat.id, r["headline"])
+        _set(s["id"], status="pending", headline=r["headline"].strip(), hook=r["hook"].strip(),
+             confidence=conf, unconfirmed=int(bool(r.get("unconfirmed_wording"))),
+             image_path=image, sources=json.dumps(urls))
+        log.info("story %s ready: %s", s["id"], r["headline"])
+
+
+def _set(story_id: int, **fields):
+    cols = ", ".join(f"{k}=?" for k in fields)
+    with connect() as con:
+        con.execute(f"UPDATE stories SET {cols} WHERE id=?", (*fields.values(), story_id))
+
+
+def dispatch_pending(cfg: Config):
+    with connect() as con:
+        stories = con.execute("SELECT * FROM stories WHERE status='pending' AND approval_msg_id IS NULL").fetchall()
+    for s in stories:
+        cat = cfg.category_by_id(s["category"])
+        if cat.manual_approval:
+            msg_id = bot.send_approval(s, cat)
+            _set(s["id"], approval_msg_id=msg_id)
+        else:
+            _set(s["id"], status="approved")
+            publishers.publish_story(cfg, s["id"])
+
+
+def cycle(cfg: Config, llm: LLM):
+    ingest(cfg)
+    classify_new(cfg, llm)
+    verify_stories(cfg, llm)
+    dispatch_pending(cfg)

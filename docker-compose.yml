@@ -1,0 +1,10 @@
+services:
+  monit:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "8080:8080"   # serves generated images (needed for Instagram)
+    volumes:
+      - ./data:/data
+      - ./config.yaml:/srv/config.yaml:ro

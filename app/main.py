@@ -1,0 +1,53 @@
+import logging
+import sys
+import threading
+import time
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+from . import bot, pipeline
+from .config import IMAGE_DIR, load_config
+from .db import init_db
+from .llm import LLM
+
+log = logging.getLogger("monit")
+
+
+def serve_images(port: int = 8080):
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    handler = partial(SimpleHTTPRequestHandler, directory=str(IMAGE_DIR))
+    ThreadingHTTPServer(("0.0.0.0", port), handler).serve_forever()
+
+
+def run():
+    cfg = load_config()
+    init_db()
+    llm = LLM(cfg.llm_model)
+    threading.Thread(target=bot.poll_forever, args=(cfg,), daemon=True).start()
+    threading.Thread(target=serve_images, daemon=True).start()
+    while True:
+        started = time.time()
+        try:
+            pipeline.cycle(cfg, llm)
+        except Exception:
+            log.exception("cycle failed")
+        time.sleep(max(30, cfg.interval_minutes * 60 - (time.time() - started)))
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if cmd == "tg-login":
+        from .ingest.telegram import login
+
+        login()
+    elif cmd == "once":
+        cfg = load_config()
+        init_db()
+        pipeline.cycle(cfg, LLM(cfg.llm_model))
+    else:
+        run()
+
+
+if __name__ == "__main__":
+    main()

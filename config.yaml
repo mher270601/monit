@@ -1,0 +1,42 @@
+interval_minutes: 12
+max_items_per_cycle: 15      # LLM calls are rate limited on free tier
+story_ttl_hours: 48
+llm_model: gemini-2.5-flash
+
+categories:
+  cybersecurity:
+    id: 1
+    tone: urgent and practical
+    min_sources: 2
+    min_confidence: 0.7
+    manual_approval: true     # set false later to auto-publish
+  markets:
+    id: 2
+    tone: factual and calm
+    min_sources: 2
+    min_confidence: 0.7
+    manual_approval: true
+    disclaimer: "Not financial advice."
+  world:
+    id: 3
+    tone: sober and neutral
+    min_sources: 3
+    min_confidence: 0.85
+    manual_approval: true     # always enforced for category 3
+
+publish_to: [telegram]        # add: x, facebook, instagram once credentials are set
+
+# RSS sources. X / Instagram / Facebook accounts can be added through an RSS bridge
+# (e.g. self-hosted RSSHub: http://rsshub:1200/twitter/user/<name>) - best effort.
+rss:
+  - {name: BleepingComputer, url: "https://www.bleepingcomputer.com/feed/"}
+  - {name: The Hacker News, url: "https://feeds.feedburner.com/TheHackersNews"}
+  - {name: Krebs on Security, url: "https://krebsonsecurity.com/feed/"}
+  - {name: Forbes, url: "https://www.forbes.com/real-time/feed2/"}
+  - {name: CNBC Markets, url: "https://www.cnbc.com/id/10000664/device/rss/rss.html"}
+  - {name: Reuters World, url: "https://news.google.com/rss/search?q=site:reuters.com+world&hl=en-US&gl=US&ceid=US:en"}
+  - {name: BBC World, url: "https://feeds.bbci.co.uk/news/world/rss.xml"}
+  - {name: Defense News, url: "https://www.defensenews.com/arc/outboundfeeds/rss/?outputType=xml"}
+
+# Public Telegram channels (usernames without @); needs TELEGRAM_API_ID/HASH
+telegram_channels: []
