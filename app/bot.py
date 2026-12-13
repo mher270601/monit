@@ -33,26 +33,35 @@ def send_approval(story, cat) -> int:
     return res["message_id"]
 
 
+def _safe(method: str, **kw):
+    try:
+        return _api(method, **kw)
+    except Exception as e:
+        log.warning("%s failed: %s", method, e)
+
+
 def _handle_callback(cfg: Config, cb: dict):
     if str(cb["from"]["id"]) != env("TELEGRAM_ADMIN_CHAT_ID"):
-        _api("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Not allowed"})
+        _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Not allowed"})
         return
     action, sid = cb["data"].split(":")
     sid = int(sid)
     with connect() as con:
         row = con.execute("SELECT status FROM stories WHERE id=?", (sid,)).fetchone()
         if not row or row["status"] != "pending":
-            _api("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Already handled"})
+            _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Already handled"})
             return
         con.execute("UPDATE stories SET status=? WHERE id=?", ("approved" if action == "ok" else "rejected", sid))
     msg = cb["message"]
-    _api("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Publishing..." if action == "ok" else "Rejected"})
-    _api("editMessageReplyMarkup", data={"chat_id": msg["chat"]["id"], "message_id": msg["message_id"],
-                                         "reply_markup": json.dumps({"inline_keyboard": []})})
-    if action == "ok":
-        results = publishers.publish_story(cfg, sid)
-        summary = "\n".join(f"{p}: {r}" for p, r in results.items())
-        _api("sendMessage", data={"chat_id": msg["chat"]["id"], "text": f"Story {sid}\n{summary}"})
+    _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Publishing..." if action == "ok" else "Rejected"})
+    if action == "no":
+        _safe("deleteMessage", data={"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]})
+        return
+    _safe("editMessageReplyMarkup", data={"chat_id": msg["chat"]["id"], "message_id": msg["message_id"],
+                                          "reply_markup": json.dumps({"inline_keyboard": []})})
+    results = publishers.publish_story(cfg, sid)
+    summary = "\n".join(f"{p}: {r}" for p, r in results.items())
+    _safe("sendMessage", data={"chat_id": msg["chat"]["id"], "text": f"Story {sid}\n{summary}"})
 
 
 def poll_forever(cfg: Config):
