@@ -41,6 +41,10 @@ def main():
         from .ingest.telegram import login
 
         login()
+    elif cmd == "x-login":
+        from .x_oauth import login
+
+        login()
     elif cmd == "once":
         cfg = load_config()
         init_db()

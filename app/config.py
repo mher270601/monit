@@ -28,7 +28,7 @@ class Config:
     interval_minutes: int = 12
     max_items_per_cycle: int = 15
     story_ttl_hours: int = 48
-    llm_model: str = "gemini-2.5-flash"
+    llm_model: str = "gemini-3.5-flash-lite"
     categories: dict = field(default_factory=dict)
     publish_to: list = field(default_factory=lambda: ["telegram"])
     rss: list = field(default_factory=list)

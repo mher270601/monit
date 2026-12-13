@@ -26,6 +26,7 @@ class LLM:
                 time.sleep(10 * (attempt + 1))
                 continue
             r.raise_for_status()
-            text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
             return json.loads(text)
         raise RuntimeError("LLM unavailable or rate limited")

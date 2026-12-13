@@ -2,7 +2,7 @@ import json
 import logging
 
 from . import bot, publishers
-from .cluster import similarity
+from .cluster import similarity, tokens
 from .config import Config
 from .db import connect, now
 from .images import make_card
@@ -72,15 +72,35 @@ def classify_new(cfg: Config, llm: LLM):
             if not r.get("relevant") or cfg.category_by_id(cat or 0) is None:
                 con.execute("UPDATE items SET status='skipped' WHERE id=?", (it["id"],))
                 continue
-            story_id = _find_or_create_story(con, cfg, it, cat)
+            story_id = _find_or_create_story(con, cfg, it, cat, llm)
             con.execute("UPDATE items SET status='clustered', story_id=? WHERE id=?", (story_id, it["id"]))
 
 
-def _find_or_create_story(con, cfg: Config, it, cat: int) -> int:
+MERGE_PROMPT = """Is the new news item about the SAME specific event/story as one of the existing stories?
+Return JSON: {{"same_as": <existing story id or null>}}. Be strict: related topics are not the same event.
+
+New item: {title}
+Existing stories:
+{existing}"""
+
+
+def _find_or_create_story(con, cfg: Config, it, cat: int, llm: LLM | None = None) -> int:
     cutoff = now() - cfg.story_ttl_hours * 3600
-    for s in con.execute("SELECT id, title FROM stories WHERE category=? AND created>?", (cat, cutoff)):
+    rows = con.execute("SELECT id, title FROM stories WHERE category=? AND created>?", (cat, cutoff)).fetchall()
+    for s in rows:
         if similarity(s["title"], it["title"]) >= SIMILAR:
             return s["id"]
+    if llm is not None:
+        mine = tokens(it["title"])
+        cands = [s for s in rows if mine & tokens(s["title"])][:10]
+        if cands:
+            try:
+                r = llm.json(MERGE_PROMPT.format(
+                    title=it["title"], existing="\n".join(f"{s['id']}: {s['title']}" for s in cands)))
+                if r.get("same_as") in {s["id"] for s in cands}:
+                    return r["same_as"]
+            except Exception as e:
+                log.warning("merge check failed: %s", e)
     cur = con.execute("INSERT INTO stories(category,title,created) VALUES(?,?,?)", (cat, it["title"], now()))
     return cur.lastrowid
 

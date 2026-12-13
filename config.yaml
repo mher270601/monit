@@ -1,7 +1,7 @@
 interval_minutes: 12
 max_items_per_cycle: 15      # LLM calls are rate limited on free tier
 story_ttl_hours: 48
-llm_model: gemini-2.5-flash
+llm_model: gemini-3.5-flash-lite
 
 categories:
   cybersecurity:
@@ -24,7 +24,7 @@ categories:
     min_confidence: 0.85
     manual_approval: true     # always enforced for category 3
 
-publish_to: [telegram]        # add: x, facebook, instagram once credentials are set
+publish_to: [telegram, x]     # add: facebook, instagram once credentials are set
 
 # RSS sources. X / Instagram / Facebook accounts can be added through an RSS bridge
 # (e.g. self-hosted RSSHub: http://rsshub:1200/twitter/user/<name>) - best effort.

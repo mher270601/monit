@@ -19,14 +19,9 @@ def telegram(story, cat) -> str:
 
 
 def x(story, cat) -> str:
-    import tweepy
+    from .. import x_oauth
 
-    auth = tweepy.OAuth1UserHandler(env("X_API_KEY"), env("X_API_SECRET"), env("X_ACCESS_TOKEN"), env("X_ACCESS_SECRET"))
-    media = tweepy.API(auth).media_upload(story["image_path"])
-    client = tweepy.Client(consumer_key=env("X_API_KEY"), consumer_secret=env("X_API_SECRET"),
-                           access_token=env("X_ACCESS_TOKEN"), access_token_secret=env("X_ACCESS_SECRET"))
-    res = client.create_tweet(text=build_text(story, cat, "x"), media_ids=[media.media_id])
-    return f"tweet {res.data['id']}"
+    return f"tweet {x_oauth.post(build_text(story, cat, 'x'), story['image_path'])}"
 
 
 def facebook(story, cat) -> str:
