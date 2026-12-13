@@ -12,7 +12,8 @@ GRAPH = "https://graph.facebook.com/v21.0"
 def telegram(story, cat) -> str:
     with open(story["image_path"], "rb") as f:
         r = httpx.post(f"https://api.telegram.org/bot{env('TELEGRAM_BOT_TOKEN')}/sendPhoto", timeout=60,
-                       data={"chat_id": env("TELEGRAM_CHANNEL"), "caption": build_text(story, cat)[:1024]},
+                       data={"chat_id": env("TELEGRAM_CHANNEL"), "caption": build_text(story, cat),
+                             "parse_mode": "HTML"},
                        files={"photo": f})
     r.raise_for_status()
     return f"message {r.json()['result']['message_id']}"

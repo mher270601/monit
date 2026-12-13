@@ -1,25 +1,40 @@
+import html
 import json
 
 from .config import Category
+from .ingest.rss import domain_of
+
+
+def _sources(story) -> list[dict]:
+    out = []
+    for s in json.loads(story["sources"] or "[]"):
+        if isinstance(s, str):  # stories saved before sources had names
+            s = {"name": domain_of(s), "url": s}
+        out.append(s)
+    return out
 
 
 def build_text(story, cat: Category, platform: str = "telegram") -> str:
-    sources = json.loads(story["sources"] or "[]")
+    """telegram -> HTML (parse_mode=HTML); other platforms -> plain text."""
+    sources = _sources(story)
     parts = [story["headline"], story["hook"]]
     if cat.disclaimer:
         parts.append(cat.disclaimer)
-    head = "\n\n".join(parts)
     if platform == "x":
         # X counts any URL as 23 chars; keep one source link.
-        link = sources[0] if sources else ""
-        room = 280 - (24 if link else 0)
-        head = head[:room]
+        link = sources[0]["url"] if sources else ""
+        head = "\n\n".join(parts)[:280 - (24 if link else 0)]
         return f"{head}\n{link}".strip()
-    src = "\n".join(sources[:3])
-    return f"{head}\n\nSource{'s' if len(sources) > 1 else ''}:\n{src}" if src else head
+    if platform == "telegram":
+        head = "\n\n".join(html.escape(p) for p in parts)
+        links = " · ".join(f'<a href="{html.escape(s["url"], quote=True)}">{html.escape(s["name"])}</a>' for s in sources[:3])
+        return f"{head}\n\n🔗 {links}" if links else head
+    head = "\n\n".join(parts)
+    links = "\n".join(f"{s['name']}: {s['url']}" for s in sources[:3])
+    return f"{head}\n\nSources:\n{links}" if links else head
 
 
 def preview_text(story, cat: Category) -> str:
     flag = "⚠️ UNCONFIRMED" if story["unconfirmed"] else "✅ Verified"
-    meta = f"[{cat.name.upper()}] {flag}, confidence {story['confidence']:.2f}"
-    return f"{meta}\n\n{build_text(story, cat)}"[:1020]
+    meta = html.escape(f"[{cat.name.upper()}] {flag}, confidence {story['confidence']:.2f}")
+    return f"{meta}\n\n{build_text(story, cat)}"

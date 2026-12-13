@@ -146,9 +146,14 @@ def verify_stories(cfg: Config, llm: LLM):
             continue
         if not r.get("confirmed") or conf < cat.min_confidence:
             continue  # may be confirmed later by more coverage
-        urls = list(dict.fromkeys(i["url"] for i in items))[:3]
+        urls, seen = [], set()
+        for i in items:
+            name = i["source"] if "google.com" in i["domain"] else i["domain"]
+            if i["url"] not in seen and len(urls) < 3:
+                seen.add(i["url"])
+                urls.append({"name": name, "url": i["url"]})
         if len(urls) < 2:
-            urls += [c["url"] for c in corr[:1] if c["url"]]
+            urls += [{"name": c["domain"], "url": c["url"]} for c in corr[:1] if c["url"]]
         image = make_card(s["id"], cat.id, r["headline"])
         _set(s["id"], status="pending", headline=r["headline"].strip(), hook=r["hook"].strip(),
              confidence=conf, unconfirmed=int(bool(r.get("unconfirmed_wording"))),

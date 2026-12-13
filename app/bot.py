@@ -28,6 +28,7 @@ def send_approval(story, cat) -> int:
         res = _api("sendPhoto", data={
             "chat_id": env("TELEGRAM_ADMIN_CHAT_ID"),
             "caption": preview_text(story, cat),
+            "parse_mode": "HTML",
             "reply_markup": json.dumps(keyboard),
         }, files={"photo": f})
     return res["message_id"]
