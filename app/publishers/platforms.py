@@ -40,10 +40,17 @@ def instagram(story, cat) -> str:
         raise RuntimeError("PUBLIC_BASE_URL is required for Instagram")
     from pathlib import Path
 
-    image_url = f"{base}/{Path(story['image_path']).name}"
+    from PIL import Image
+
+    # The Instagram API only accepts JPEG.
+    png = Path(story["image_path"])
+    jpg = png.with_suffix(".jpg")
+    Image.open(png).convert("RGB").save(jpg, quality=92)
+    image_url = f"{base}/{jpg.name}"
+    caption = build_text(story, cat, "instagram")[:2200]
     tok = env("FB_PAGE_TOKEN")
     c = httpx.post(f"{GRAPH}/{env('IG_USER_ID')}/media", timeout=60,
-                   data={"image_url": image_url, "caption": build_text(story, cat), "access_token": tok})
+                   data={"image_url": image_url, "caption": caption, "access_token": tok})
     c.raise_for_status()
     p = httpx.post(f"{GRAPH}/{env('IG_USER_ID')}/media_publish", timeout=60,
                    data={"creation_id": c.json()["id"], "access_token": tok})
