@@ -55,11 +55,9 @@ def _handle_callback(cfg: Config, cb: dict):
         con.execute("UPDATE stories SET status=? WHERE id=?", ("approved" if action == "ok" else "rejected", sid))
     msg = cb["message"]
     _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Publishing..." if action == "ok" else "Rejected"})
+    _safe("deleteMessage", data={"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]})
     if action == "no":
-        _safe("deleteMessage", data={"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]})
         return
-    _safe("editMessageReplyMarkup", data={"chat_id": msg["chat"]["id"], "message_id": msg["message_id"],
-                                          "reply_markup": json.dumps({"inline_keyboard": []})})
     results = publishers.publish_story(cfg, sid)
     summary = "\n".join(f"{p}: {r}" for p, r in results.items())
     _safe("sendMessage", data={"chat_id": msg["chat"]["id"], "text": f"Story {sid}\n{summary}"})

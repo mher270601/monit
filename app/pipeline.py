@@ -42,9 +42,11 @@ Tasks:
 3. Write "hook": exactly one sentence explaining why readers should care.
 4. "safe": false if writing the story would require exploit code or step-by-step attack details
    (the post itself must only describe impact, affected products and mitigations, never how to attack).
+5. "intriguing": true ONLY for rare, genuinely high-impact or surprising stories (e.g. a major breach,
+   a market-moving shock, a significant escalation). Most stories must be false. Never inflate importance.
 Use ONLY facts from the sources above. Do not invent numbers or names.
 Return JSON: {{"confirmed": bool, "unconfirmed_wording": bool, "confidence": 0..1,
-"headline": str, "hook": str, "safe": bool, "reason": str}}"""
+"headline": str, "hook": str, "safe": bool, "intriguing": bool, "reason": str}}"""
 
 STRICT3 = ("This is war/military news: be very strict. Require reputable, independent outlets and "
            "consistent details; treat claims from a party to the conflict as unconfirmed.")
@@ -155,7 +157,10 @@ def verify_stories(cfg: Config, llm: LLM):
         if len(urls) < 2:
             urls += [{"name": c["domain"], "url": c["url"]} for c in corr[:1] if c["url"]]
         image = make_card(s["id"], cat.id, r["headline"])
-        _set(s["id"], status="pending", headline=r["headline"].strip(), hook=r["hook"].strip(),
+        headline = r["headline"].strip()
+        if r.get("intriguing"):
+            headline = f"❗️ {headline}"
+        _set(s["id"], status="pending", headline=headline, hook=r["hook"].strip(),
              confidence=conf, unconfirmed=int(bool(r.get("unconfirmed_wording"))),
              image_path=image, sources=json.dumps(urls))
         log.info("story %s ready: %s", s["id"], r["headline"])
