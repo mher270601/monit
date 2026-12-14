@@ -45,6 +45,10 @@ def main():
         from .x_oauth import login
 
         login()
+    elif cmd == "meta-setup":
+        from .meta_setup import run as meta_setup
+
+        meta_setup(sys.argv[2] if len(sys.argv) > 2 else None)
     elif cmd == "once":
         cfg = load_config()
         init_db()
