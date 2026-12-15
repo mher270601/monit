@@ -34,10 +34,23 @@ def facebook(story, cat) -> str:
     return f"post {r.json().get('post_id') or r.json().get('id')}"
 
 
-def instagram(story, cat) -> str:
+def _public_image_url(jpg, tok: str) -> str:
+    """Public URL Instagram can download. Prefers PUBLIC_BASE_URL; otherwise hosts the image on the Page (unpublished photo)."""
     base = env("PUBLIC_BASE_URL").rstrip("/")
-    if not base:
-        raise RuntimeError("PUBLIC_BASE_URL is required for Instagram")
+    if base:
+        return f"{base}/{jpg.name}"
+    with open(jpg, "rb") as f:
+        up = httpx.post(f"{GRAPH}/{env('FB_PAGE_ID')}/photos", timeout=60,
+                        data={"published": "false", "temporary": "true", "access_token": tok},
+                        files={"source": f})
+    up.raise_for_status()
+    info = httpx.get(f"{GRAPH}/{up.json()['id']}", params={"fields": "images", "access_token": tok}, timeout=30)
+    info.raise_for_status()
+    return info.json()["images"][0]["source"]
+
+
+def instagram(story, cat) -> str:
+    import time
     from pathlib import Path
 
     from PIL import Image
@@ -46,13 +59,21 @@ def instagram(story, cat) -> str:
     png = Path(story["image_path"])
     jpg = png.with_suffix(".jpg")
     Image.open(png).convert("RGB").save(jpg, quality=92)
-    image_url = f"{base}/{jpg.name}"
-    caption = build_text(story, cat, "instagram")[:2200]
     tok = env("FB_PAGE_TOKEN")
+    image_url = _public_image_url(jpg, tok)
+    caption = build_text(story, cat, "instagram")[:2200]
     c = httpx.post(f"{GRAPH}/{env('IG_USER_ID')}/media", timeout=60,
                    data={"image_url": image_url, "caption": caption, "access_token": tok})
     c.raise_for_status()
+    container = c.json()["id"]
+    for _ in range(10):
+        st = httpx.get(f"{GRAPH}/{container}", params={"fields": "status_code", "access_token": tok}, timeout=30).json()
+        if st.get("status_code") == "FINISHED":
+            break
+        if st.get("status_code") == "ERROR":
+            raise RuntimeError("Instagram could not process the image")
+        time.sleep(2)
     p = httpx.post(f"{GRAPH}/{env('IG_USER_ID')}/media_publish", timeout=60,
-                   data={"creation_id": c.json()["id"], "access_token": tok})
+                   data={"creation_id": container, "access_token": tok})
     p.raise_for_status()
     return f"media {p.json()['id']}"
