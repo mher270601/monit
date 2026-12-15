@@ -1,6 +1,8 @@
 import html
 import json
 
+import httpx
+
 from .config import Category
 from .ingest.rss import domain_of
 
@@ -12,6 +14,16 @@ def _sources(story) -> list[dict]:
             s = {"name": domain_of(s), "url": s}
         out.append(s)
     return out
+
+
+def _shorten(url: str) -> str:
+    try:
+        r = httpx.get("https://is.gd/create.php", params={"format": "simple", "url": url}, timeout=10)
+        if r.status_code == 200 and r.text.startswith("http"):
+            return r.text.strip()
+    except httpx.HTTPError:
+        pass
+    return url
 
 
 def build_text(story, cat: Category, platform: str = "telegram") -> str:
@@ -31,10 +43,10 @@ def build_text(story, cat: Category, platform: str = "telegram") -> str:
         return f"{head}\n\n🔗 {links}" if links else head
     head = "\n\n".join(parts)
     if platform == "facebook":
-        # Facebook auto-links bare domains; Google News redirects keep the feed name.
-        labels = [s["name"] if "news.google." in s["url"] else domain_of(s["url"]) for s in sources[:3]]
-    else:
-        labels = [s["name"] for s in sources[:3]]
+        # Facebook can't hide a URL behind text, so show the exact article link, shortened.
+        lines = [f"{s['name']}: {_shorten(s['url'])}" for s in sources[:2]]
+        return f"{head}\n\n🔗 " + "\n".join(lines) if lines else head
+    labels = [s["name"] for s in sources[:3]]
     return f"{head}\n\n🔗 {' · '.join(labels)}" if labels else head
 
 
