@@ -30,8 +30,14 @@ def build_text(story, cat: Category, platform: str = "telegram") -> str:
         links = " · ".join(f'<a href="{html.escape(s["url"], quote=True)}">{html.escape(s["name"])}</a>' for s in sources[:3])
         return f"{head}\n\n🔗 {links}" if links else head
     head = "\n\n".join(parts)
-    links = "\n".join(f"{s['name']}: {s['url']}" for s in sources[:3])
-    return f"{head}\n\nSources:\n{links}" if links else head
+    names = " · ".join(s["name"] for s in sources[:3])
+    if not names:
+        return head
+    text = f"{head}\n\n🔗 {names}"
+    # Instagram captions can't hold clickable links; Facebook gets one clickable link.
+    if platform == "facebook":
+        text += f"\n{sources[0]['url']}"
+    return text
 
 
 def preview_text(story, cat: Category) -> str:
