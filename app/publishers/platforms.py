@@ -28,7 +28,7 @@ def x(story, cat) -> str:
 def facebook(story, cat) -> str:
     with open(story["image_path"], "rb") as f:
         r = httpx.post(f"{GRAPH}/{env('FB_PAGE_ID')}/photos", timeout=60,
-                       data={"caption": build_text(story, cat), "access_token": env("FB_PAGE_TOKEN")},
+                       data={"caption": build_text(story, cat, "facebook"), "access_token": env("FB_PAGE_TOKEN")},
                        files={"source": f})
     r.raise_for_status()
     return f"post {r.json().get('post_id') or r.json().get('id')}"
