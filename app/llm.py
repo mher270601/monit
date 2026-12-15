@@ -11,22 +11,34 @@ URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateC
 
 
 class LLM:
+    # Tried in order when the primary model is out of daily quota or overloaded.
+    FALLBACKS = ["gemini-3.5-flash", "gemini-flash-latest"]
+
     def __init__(self, model: str):
         self.model = model
 
-    def json(self, prompt: str, retries: int = 4) -> dict:
+    def json(self, prompt: str, retries: int = 2) -> dict:
         body = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
         }
         headers = {"x-goog-api-key": env("GEMINI_API_KEY")}
-        for attempt in range(retries):
-            r = httpx.post(URL.format(model=self.model), json=body, headers=headers, timeout=90)
-            if r.status_code in (429, 500, 503):
-                time.sleep(10 * (attempt + 1))
-                continue
-            r.raise_for_status()
-            parts = r.json()["candidates"][0]["content"]["parts"]
-            text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
-            return json.loads(text)
-        raise RuntimeError("LLM unavailable or rate limited")
+        last = ""
+        for model in [self.model] + [m for m in self.FALLBACKS if m != self.model]:
+            for attempt in range(retries):
+                try:
+                    r = httpx.post(URL.format(model=model), json=body, headers=headers, timeout=60)
+                except httpx.HTTPError as e:
+                    last = f"{model}: {type(e).__name__}"
+                    continue
+                if r.status_code in (429, 500, 503):
+                    last = f"{model}: HTTP {r.status_code}"
+                    if r.status_code == 429 and "per day" in r.text.lower():
+                        break  # daily quota gone, go to next model
+                    time.sleep(5 * (attempt + 1))
+                    continue
+                r.raise_for_status()
+                parts = r.json()["candidates"][0]["content"]["parts"]
+                text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
+                return json.loads(text)
+        raise RuntimeError(f"LLM unavailable or rate limited ({last})")
