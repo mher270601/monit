@@ -76,5 +76,6 @@ def poll_forever(cfg: Config):
                     except Exception:
                         log.exception("callback failed")
         except Exception as e:
-            log.warning("poll error: %s", e)
+            # httpx errors embed the request URL, which contains the bot token.
+            log.warning("poll error: %s", str(e).replace(env("TELEGRAM_BOT_TOKEN"), "<bot-token>"))
             time.sleep(5)
