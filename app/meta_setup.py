@@ -31,7 +31,7 @@ def _set_env(values: dict):
 def _get(path: str, **params):
     r = httpx.get(f"{GRAPH}/{path}", params=params, timeout=30)
     if r.status_code >= 400:
-        raise SystemExit(f"Meta API error: {r.status_code} {r.text}")
+        raise SystemExit(f"Meta API error: {r.status_code} {r.json().get('error', {}).get('message', '')[:120].split(' ')[0:6]}")
     return r.json()
 
 
@@ -45,7 +45,13 @@ def run(page_name: str | None = None):
         print("Exchanged for a long-lived user token.")
     pages = _get("me/accounts", fields="id,name,access_token,instagram_business_account", access_token=token).get("data", [])
     if not pages:
-        raise SystemExit("No Pages found. The token needs pages_show_list and access to your Page.")
+        # Pages managed through a business portfolio are missing from /me/accounts but readable by id.
+        page_id = env("META_PAGE_ID") or env("FB_PAGE_ID") or (page_name if page_name and page_name.isdigit() else "")
+        if not page_id:
+            raise SystemExit("No Pages listed. Set META_PAGE_ID in .env (your Page id) and run again.")
+        pages = [_get(page_id, fields="id,name,access_token,instagram_business_account", access_token=token)]
+        if "access_token" not in pages[0]:
+            raise SystemExit("Meta did not return a Page token. Check you have full control of the Page.")
     for p in pages:
         ig = p.get("instagram_business_account", {}).get("id", "none linked")
         print(f"- {p['name']} (page id {p['id']}, instagram: {ig})")

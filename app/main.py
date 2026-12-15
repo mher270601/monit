@@ -36,6 +36,7 @@ def run():
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # request URLs can contain tokens
     cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
     if cmd == "tg-login":
         from .ingest.telegram import login

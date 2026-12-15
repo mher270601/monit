@@ -24,7 +24,7 @@ categories:
     min_confidence: 0.85
     manual_approval: true     # always enforced for category 3
 
-publish_to: [telegram, x]     # add: facebook, instagram once credentials are set
+publish_to: [telegram, facebook, x]     # add: instagram once PUBLIC_BASE_URL is reachable from the internet
 
 # RSS sources. X / Instagram / Facebook accounts can be added through an RSS bridge
 # (e.g. self-hosted RSSHub: http://rsshub:1200/twitter/user/<name>) - best effort.
