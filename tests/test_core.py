@@ -1,6 +1,7 @@
 import json
 
 from app import pipeline
+from app import bot
 from app.cluster import similarity
 from app.config import load_config
 from app.db import connect, init_db
@@ -15,6 +16,52 @@ def test_similarity():
 def test_category3_always_manual():
     cfg = load_config()
     assert cfg.category_by_id(3).manual_approval is True
+
+
+def test_admin_chat_ids_support_multiple_and_legacy(monkeypatch):
+    monkeypatch.setattr(bot, "env", lambda key: {
+        "TELEGRAM_ADMIN_CHAT_IDS": "123, 456,123",
+        "TELEGRAM_ADMIN_CHAT_ID": "789",
+    }.get(key, ""))
+    assert bot.admin_chat_ids() == ["123", "456"]
+
+    monkeypatch.setattr(bot, "env", lambda key: "789" if key == "TELEGRAM_ADMIN_CHAT_ID" else "")
+    assert bot.admin_chat_ids() == ["789"]
+
+
+def test_admin_chat_ids_reject_invalid_values(monkeypatch):
+    monkeypatch.setattr(bot, "env", lambda key: "123,not-a-user" if key == "TELEGRAM_ADMIN_CHAT_IDS" else "")
+    try:
+        bot.admin_chat_ids()
+    except ValueError as exc:
+        assert "numeric Telegram user IDs" in str(exc)
+    else:
+        raise AssertionError("Invalid admin IDs should fail")
+
+
+def test_send_approval_sends_to_every_admin(monkeypatch, tmp_path):
+    sent_to = []
+    image = tmp_path / "preview.png"
+    image.write_bytes(b"image")
+    monkeypatch.setattr(bot, "admin_chat_ids", lambda: ["123", "456"])
+    monkeypatch.setattr(
+        bot,
+        "_api",
+        lambda method, **kw: sent_to.append(kw["data"]["chat_id"]) or {"message_id": len(sent_to)},
+    )
+    cfg = load_config()
+    story = {
+        "id": 7,
+        "image_path": str(image),
+        "headline": "Headline",
+        "hook": "Hook",
+        "sources": "[]",
+        "unconfirmed": 0,
+        "confidence": 0.9,
+    }
+
+    assert bot.send_approval(story, cfg.category_by_id(1)) == 1
+    assert sent_to == ["123", "456"]
 
 
 def test_build_text_disclaimer_and_x_limit(monkeypatch, tmp_path):

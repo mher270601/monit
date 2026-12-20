@@ -19,19 +19,38 @@ def _api(method: str, **kw):
     return r.json()["result"]
 
 
+def admin_chat_ids() -> list[str]:
+    configured = env("TELEGRAM_ADMIN_CHAT_IDS") or env("TELEGRAM_ADMIN_CHAT_ID")
+    chat_ids = list(dict.fromkeys(chat_id.strip() for chat_id in configured.split(",") if chat_id.strip()))
+    if not chat_ids:
+        raise RuntimeError("Set TELEGRAM_ADMIN_CHAT_IDS to one or more numeric Telegram user IDs")
+    if any(not chat_id.lstrip("-").isdigit() for chat_id in chat_ids):
+        raise ValueError("TELEGRAM_ADMIN_CHAT_IDS must contain comma-separated numeric Telegram user IDs")
+    return chat_ids
+
+
 def send_approval(story, cat) -> int:
     keyboard = {"inline_keyboard": [[
         {"text": "✅ Approve", "callback_data": f"ok:{story['id']}"},
         {"text": "❌ Reject", "callback_data": f"no:{story['id']}"},
     ]]}
-    with open(story["image_path"], "rb") as f:
-        res = _api("sendPhoto", data={
-            "chat_id": env("TELEGRAM_ADMIN_CHAT_ID"),
-            "caption": preview_text(story, cat),
-            "parse_mode": "HTML",
-            "reply_markup": json.dumps(keyboard),
-        }, files={"photo": f})
-    return res["message_id"]
+    sent = []
+    for chat_id in admin_chat_ids():
+        try:
+            with open(story["image_path"], "rb") as f:
+                res = _api("sendPhoto", data={
+                    "chat_id": chat_id,
+                    "caption": preview_text(story, cat),
+                    "parse_mode": "HTML",
+                    "reply_markup": json.dumps(keyboard),
+                }, files={"photo": f})
+            sent.append(res["message_id"])
+        except httpx.HTTPError as e:
+            status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else "request error"
+            log.warning("Approval delivery failed for Telegram admin %s (HTTP %s)", chat_id, status)
+    if not sent:
+        raise RuntimeError("Could not deliver approval preview to any configured Telegram admin")
+    return sent[0]
 
 
 def _safe(method: str, **kw):
@@ -42,7 +61,7 @@ def _safe(method: str, **kw):
 
 
 def _handle_callback(cfg: Config, cb: dict):
-    if str(cb["from"]["id"]) != env("TELEGRAM_ADMIN_CHAT_ID"):
+    if str(cb["from"]["id"]) not in admin_chat_ids():
         _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Not allowed"})
         return
     action, sid = cb["data"].split(":")

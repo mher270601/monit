@@ -10,6 +10,11 @@ then publishes to Telegram, X, Facebook and Instagram.
 3. Local test: `pip install -r requirements.txt && python -m app.main once`
 4. Server: `docker compose up -d --build`
 
+Set `TELEGRAM_ADMIN_CHAT_IDS` to a comma-separated list of numeric Telegram user IDs, for example
+`123456789,987654321`. Each admin must start a private chat with the bot using `/start`. Any configured
+admin can approve or reject a story; the first action wins. `TELEGRAM_ADMIN_CHAT_ID` remains supported
+for existing single-admin setups.
+
 To read Telegram channels, set `TELEGRAM_API_ID/HASH`, add channels to `telegram_channels`, and run
 `python -m app.main tg-login` once (`data/` keeps the session).
 
