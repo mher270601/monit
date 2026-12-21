@@ -2,6 +2,8 @@ interval_minutes: 12
 max_items_per_cycle: 15      # LLM calls are rate limited on free tier
 story_ttl_hours: 48
 llm_model: gemini-3.5-flash-lite
+schedule_timezone: Asia/Yerevan
+publishing_slots: ["09:00", "12:00", "15:00", "18:00", "21:00"]
 
 categories:
   cybersecurity:
@@ -9,7 +11,7 @@ categories:
     tone: urgent and practical
     min_sources: 2
     min_confidence: 0.7
-    manual_approval: true     # set false later to auto-publish
+    manual_approval: true
   markets:
     id: 2
     tone: factual and calm

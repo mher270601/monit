@@ -13,13 +13,13 @@ PLATFORMS = {
 }
 
 
-def publish_story(cfg: Config, story_id: int) -> dict:
+def publish_story(cfg: Config, story_id: int, destinations: list[str] | None = None) -> dict:
     """Publish to each configured platform once; failures on one platform don't block the others."""
     with connect() as con:
         story = con.execute("SELECT * FROM stories WHERE id=?", (story_id,)).fetchone()
     cat = cfg.category_by_id(story["category"])
     results = {}
-    for name in cfg.publish_to:
+    for name in destinations if destinations is not None else cfg.publish_to:
         with connect() as con:
             done = con.execute("SELECT 1 FROM posts WHERE story_id=? AND platform=? AND status='ok'",
                                (story_id, name)).fetchone()

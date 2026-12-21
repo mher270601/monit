@@ -19,12 +19,26 @@ def serve_images(port: int = 8080):
     ThreadingHTTPServer(("0.0.0.0", port), handler).serve_forever()
 
 
+def schedule_forever(cfg):
+    while True:
+        try:
+            from .scheduling import publish_due_posts
+
+            for story_id, results in publish_due_posts(cfg):
+                summary = "\n".join(f"{platform}: {result}" for platform, result in results.items())
+                bot.notify_admins(f"Story {story_id} — scheduled publication results\n{summary}")
+        except Exception:
+            log.exception("scheduled publishing cycle failed")
+        time.sleep(15)
+
+
 def run():
     cfg = load_config()
     init_db()
     llm = LLM(cfg.llm_model)
     threading.Thread(target=bot.poll_forever, args=(cfg,), daemon=True).start()
     threading.Thread(target=serve_images, daemon=True).start()
+    threading.Thread(target=schedule_forever, args=(cfg,), daemon=True).start()
     while True:
         started = time.time()
         try:

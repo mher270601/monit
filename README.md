@@ -15,6 +15,19 @@ Set `TELEGRAM_ADMIN_CHAT_IDS` to a comma-separated list of numeric Telegram user
 admin can approve or reject a story; the first action wins. `TELEGRAM_ADMIN_CHAT_ID` remains supported
 for existing single-admin setups.
 
+Every generated story requires a human decision. **Approve & publish now** sends it to the configured
+platforms immediately. **Schedule** lets an admin select a free configured slot or enter a custom
+`YYYY-MM-DD HH:MM [Timezone]` time; the default timezone is `Asia/Yerevan`. Scheduled posts are
+published by the running app when due. Set `schedule_timezone` and `publishing_slots` in `config.yaml`
+to change the default timezone and predefined slots. The app must remain online for scheduled posts
+to publish on time.
+
+Admins can select **Edit text**, send a revised text message, then review the refreshed preview and
+approve or schedule it. Source attribution and required category disclaimers are retained/appended
+automatically. Send `/cancel` to leave an edit or custom-time entry.
+Admins can also select **Replace image**, send a JPEG, PNG, or WebP photo (up to 20 MB), and review
+the refreshed preview before approving or scheduling.
+
 To read Telegram channels, set `TELEGRAM_API_ID/HASH`, add channels to `telegram_channels`, and run
 `python -m app.main tg-login` once (`data/` keeps the session).
 
@@ -24,5 +37,5 @@ Every post ends with source links. Category 2 adds "Not financial advice." Categ
 
 ## Notes
 - X/Instagram/Facebook accounts as *sources* only work through an RSS bridge (e.g. RSSHub) and are best effort.
-- Instagram publishing needs `PUBLIC_BASE_URL` pointing at port 8080 of the server.
+- Instagram publishing needs a publicly reachable image URL or the configured Facebook Page image hosting fallback.
 - Tests: `pytest`

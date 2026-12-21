@@ -1,6 +1,8 @@
 import os
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from dotenv import load_dotenv
@@ -33,6 +35,8 @@ class Config:
     publish_to: list = field(default_factory=lambda: ["telegram"])
     rss: list = field(default_factory=list)
     telegram_channels: list = field(default_factory=list)
+    schedule_timezone: str = "Asia/Yerevan"
+    publishing_slots: list[str] = field(default_factory=lambda: ["09:00", "12:00", "15:00", "18:00", "21:00"])
 
     def category_by_id(self, cid: int) -> Category | None:
         return next((c for c in self.categories.values() if c.id == cid), None)
@@ -42,11 +46,21 @@ def load_config(path: Path | None = None) -> Config:
     path = Path(os.environ.get("CONFIG_PATH", path or ROOT / "config.yaml"))
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     cats = {n: Category(name=n, **c) for n, c in raw.pop("categories").items()}
+    cfg = Config(categories=cats, **raw)
+    try:
+        ZoneInfo(cfg.schedule_timezone)
+    except ZoneInfoNotFoundError as e:
+        raise ValueError(f"Unknown scheduling timezone: {cfg.schedule_timezone}") from e
+    for slot in cfg.publishing_slots:
+        try:
+            datetime.strptime(slot, "%H:%M")
+        except ValueError as e:
+            raise ValueError(f"Invalid publishing slot {slot!r}; expected HH:MM") from e
     # War news is never auto-published.
     for c in cats.values():
         if c.id == 3:
             c.manual_approval = True
-    return Config(categories=cats, **raw)
+    return cfg
 
 
 def env(name: str, default: str = "") -> str:

@@ -29,7 +29,8 @@ def _shorten(url: str) -> str:
 def build_text(story, cat: Category, platform: str = "telegram") -> str:
     """telegram -> HTML (parse_mode=HTML); other platforms -> plain text."""
     sources = _sources(story)
-    parts = [story["headline"], story["hook"]]
+    edited_text = story["edited_text"] if "edited_text" in story.keys() else None
+    parts = [edited_text] if edited_text else [story["headline"], story["hook"]]
     if cat.disclaimer:
         parts.append(cat.disclaimer)
     if platform == "x":

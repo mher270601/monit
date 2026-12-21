@@ -181,12 +181,8 @@ def dispatch_pending(cfg: Config):
         stories = con.execute("SELECT * FROM stories WHERE status='pending' AND approval_msg_id IS NULL").fetchall()
     for s in stories:
         cat = cfg.category_by_id(s["category"])
-        if cat.manual_approval:
-            msg_id = bot.send_approval(s, cat)
-            _set(s["id"], approval_msg_id=msg_id)
-        else:
-            _set(s["id"], status="approved")
-            publishers.publish_story(cfg, s["id"])
+        msg_id = bot.send_approval(s, cat)
+        _set(s["id"], approval_msg_id=msg_id)
 
 
 def cycle(cfg: Config, llm: LLM):
