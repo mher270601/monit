@@ -1,8 +1,8 @@
 """Telegram approval bot (long polling, plain Bot API)."""
 import json
 import logging
-import os
 import time
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -12,8 +12,9 @@ import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from . import publishers
-from .config import IMAGE_DIR, Config, env
+from .config import Config, env
 from .db import connect
+from .images import MAX_IMAGES, image_paths, save_uploaded_image
 from .post import preview_text
 from .scheduling import ScheduleError, parse_local_datetime, reserve_schedule, slot_conflicts, slot_datetime
 
@@ -39,7 +40,7 @@ def admin_chat_ids() -> list[str]:
 def send_approval(story, cat) -> int:
     keyboard = {"inline_keyboard": [[
         {"text": "✏️ Edit text", "callback_data": f"edit:{story['id']}"},
-        {"text": "🖼 Replace image", "callback_data": f"image:{story['id']}"},
+        {"text": "🖼 Edit images", "callback_data": f"images:{story['id']}"},
     ], [
         {"text": "✅ Approve & publish now", "callback_data": f"ok:{story['id']}"},
         {"text": "🗓 Schedule", "callback_data": f"schedule:{story['id']}"},
@@ -49,14 +50,36 @@ def send_approval(story, cat) -> int:
     sent = []
     for chat_id in admin_chat_ids():
         try:
-            with open(story["image_path"], "rb") as f:
-                res = _api("sendPhoto", data={
+            paths = image_paths(story)
+            if len(paths) == 1:
+                with open(paths[0], "rb") as f:
+                    res = _api("sendPhoto", data={
+                        "chat_id": chat_id,
+                        "caption": preview_text(story, cat),
+                        "parse_mode": "HTML",
+                        "reply_markup": json.dumps(keyboard),
+                    }, files={"photo": f})
+                message_ids = [res["message_id"]]
+            else:
+                media = [{"type": "photo", "media": f"attach://photo{idx}"} for idx in range(len(paths))]
+                files = []
+                with ExitStack() as stack:
+                    for idx, path in enumerate(paths):
+                        file = stack.enter_context(open(path, "rb"))
+                        files.append((f"photo{idx}", (Path(path).name, file, "image/png")))
+                    album = _api("sendMediaGroup", data={
+                        "chat_id": chat_id,
+                        "media": json.dumps(media),
+                    }, files=files)
+                message_ids = [item["message_id"] for item in album]
+                controls = _api("sendMessage", data={
                     "chat_id": chat_id,
-                    "caption": preview_text(story, cat),
+                    "text": preview_text(story, cat),
                     "parse_mode": "HTML",
                     "reply_markup": json.dumps(keyboard),
-                }, files={"photo": f})
-            sent.append((chat_id, res["message_id"]))
+                })
+                message_ids.append(controls["message_id"])
+            sent.append((chat_id, message_ids[-1], message_ids))
         except httpx.HTTPError as e:
             status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else "request error"
             log.warning("Approval delivery failed for Telegram admin %s (HTTP %s)", chat_id, status)
@@ -64,8 +87,10 @@ def send_approval(story, cat) -> int:
         raise RuntimeError("Could not deliver approval preview to any configured Telegram admin")
     with connect() as con:
         con.executemany(
-            "INSERT OR REPLACE INTO approval_messages (story_id, chat_id, message_id) VALUES (?, ?, ?)",
-            [(story["id"], chat_id, message_id) for chat_id, message_id in sent],
+            """INSERT OR REPLACE INTO approval_messages
+               (story_id, chat_id, message_id, message_ids) VALUES (?, ?, ?, ?)""",
+            [(story["id"], chat_id, message_id, json.dumps(message_ids))
+             for chat_id, message_id, message_ids in sent],
         )
     return sent[0][1]
 
@@ -107,37 +132,56 @@ def _download_replacement_image(message: dict, story_id: int) -> str:
                 raise ValueError("The image dimensions are too large.")
             source.load()
             image = ImageOps.exif_transpose(source)
-            image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
-            IMAGE_DIR.mkdir(parents=True, exist_ok=True)
-            target = IMAGE_DIR / f"story_{story_id}_replacement.png"
-            temporary = IMAGE_DIR / f".story_{story_id}_replacement.tmp.png"
-            image.save(temporary, format="PNG")
-            os.replace(temporary, target)
+            has_alpha = "A" in image.getbands() or "transparency" in image.info
+            image = image.convert("RGBA" if has_alpha else "RGB")
+            target = save_uploaded_image(image, story_id)
     except UnidentifiedImageError as e:
         raise ValueError("Telegram file is not a readable image.") from e
     except OSError as e:
         raise ValueError("Could not read the replacement image.") from e
-    return str(target)
+    return target
 
 
 def _delete_approval_messages(story_id: int, current_message: dict, fallback_message_id: int | None):
     with connect() as con:
         messages = con.execute(
-            "SELECT chat_id, message_id FROM approval_messages WHERE story_id=?", (story_id,)
+            "SELECT chat_id, message_id, message_ids FROM approval_messages WHERE story_id=?", (story_id,)
         ).fetchall()
     if not messages:
         if current_message.get("message_id"):
-            messages = [(current_message["chat"]["id"], current_message["message_id"])]
+            messages = [{"chat_id": current_message["chat"]["id"],
+                         "message_id": current_message["message_id"],
+                         "message_ids": json.dumps([current_message["message_id"]])}]
         if fallback_message_id:
             fallback = (admin_chat_ids()[0], fallback_message_id)
-            if not any(str(chat_id) == str(fallback[0]) and message_id == fallback[1]
-                       for chat_id, message_id in messages):
-                messages.append(fallback)
+            if not any(str(item["chat_id"]) == str(fallback[0]) and item["message_id"] == fallback[1]
+                       for item in messages):
+                messages.append({"chat_id": fallback[0], "message_id": fallback[1],
+                                 "message_ids": json.dumps([fallback[1]])})
     for approval in messages:
-        _safe("deleteMessage", data={
-            "chat_id": approval["chat_id"],
-            "message_id": approval["message_id"],
-        })
+        try:
+            ids = json.loads(approval["message_ids"] or "[]")
+        except (TypeError, json.JSONDecodeError):
+            ids = []
+        if not ids:
+            ids = [approval["message_id"]]
+        if len(ids) == 1:
+            _safe("deleteMessage", data={"chat_id": approval["chat_id"], "message_id": ids[0]})
+        else:
+            _safe("deleteMessages", data={"chat_id": approval["chat_id"], "message_ids": json.dumps(ids)})
+
+
+def _refresh_approval_preview(cfg: Config, story_id: int, story, chat_id: int, notice: str):
+    _delete_approval_messages(
+        story_id, {"chat": {"id": chat_id}}, story["approval_msg_id"]
+    )
+    with connect() as con:
+        con.execute("DELETE FROM approval_messages WHERE story_id=?", (story_id,))
+        con.execute("UPDATE stories SET approval_msg_id=NULL WHERE id=?", (story_id,))
+    message_id = send_approval(story, cfg.category_by_id(story["category"]))
+    with connect() as con:
+        con.execute("UPDATE stories SET approval_msg_id=? WHERE id=?", (message_id, story_id))
+    notify_admins(notice)
 
 
 def _send_schedule_menu(cfg: Config, story_id: int, chat_id: int):
@@ -214,6 +258,9 @@ def _handle_message(cfg: Config, message: dict):
     chat_id = message["chat"]["id"]
     text = (message.get("text") or "").strip()
     with connect() as con:
+        image_add_request = con.execute(
+            "SELECT story_id, chat_id, image_paths, replace FROM image_add_requests WHERE user_id=?", (user_id,)
+        ).fetchone()
         edit_request = con.execute(
             "SELECT story_id, chat_id FROM edit_requests WHERE user_id=?", (user_id,)
         ).fetchone()
@@ -226,13 +273,90 @@ def _handle_message(cfg: Config, message: dict):
     if text.lower() == "/cancel" and (
         (edit_request and str(chat_id) == str(edit_request["chat_id"]))
         or (image_request and str(chat_id) == str(image_request["chat_id"]))
+        or (image_add_request and str(chat_id) == str(image_add_request["chat_id"]))
         or (schedule_request and str(chat_id) == str(schedule_request["chat_id"]))
     ):
+        for staged_path in json.loads(image_add_request["image_paths"] or "[]") if image_add_request else []:
+            Path(staged_path).unlink(missing_ok=True)
         with connect() as con:
             con.execute("DELETE FROM edit_requests WHERE user_id=?", (user_id,))
             con.execute("DELETE FROM image_edit_requests WHERE user_id=?", (user_id,))
+            con.execute("DELETE FROM image_add_requests WHERE user_id=?", (user_id,))
             con.execute("DELETE FROM schedule_requests WHERE user_id=?", (user_id,))
         _safe("sendMessage", data={"chat_id": chat_id, "text": "Cancelled."})
+        return
+    if image_add_request and str(chat_id) == str(image_add_request["chat_id"]):
+        if text.lower() == "/done":
+            staged_paths = json.loads(image_add_request["image_paths"] or "[]")
+            if not staged_paths:
+                _safe("sendMessage", data={"chat_id": chat_id, "text": "No images received. Send photos first, or use /cancel."})
+                return
+            with connect() as con:
+                story = con.execute(
+                    "SELECT * FROM stories WHERE id=? AND status='pending'",
+                    (image_add_request["story_id"],),
+                ).fetchone()
+                if not story:
+                    con.execute("DELETE FROM image_add_requests WHERE user_id=?", (user_id,))
+                    _safe("sendMessage", data={"chat_id": chat_id, "text": "This post was already handled; images were not added."})
+                    return
+                current = [] if image_add_request["replace"] else image_paths(story)
+                combined = current + [path for path in staged_paths if path not in current]
+                if len(combined) > MAX_IMAGES:
+                    _safe("sendMessage", data={"chat_id": chat_id, "text": f"A post can have at most {MAX_IMAGES} images."})
+                    return
+                if image_add_request["replace"]:
+                    con.execute(
+                        "UPDATE stories SET image_path=?, image_paths=? WHERE id=? AND status='pending'",
+                        (combined[0], json.dumps(combined[1:]), image_add_request["story_id"]),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE stories SET image_paths=? WHERE id=? AND status='pending'",
+                        (json.dumps(combined[1:]), image_add_request["story_id"]),
+                    )
+                con.execute("DELETE FROM image_add_requests WHERE user_id=?", (user_id,))
+                story = con.execute("SELECT * FROM stories WHERE id=?", (image_add_request["story_id"],)).fetchone()
+            _refresh_approval_preview(
+                cfg, image_add_request["story_id"], story, chat_id,
+                f"Images added to story {image_add_request['story_id']}. Please review the updated preview.",
+            )
+            return
+        if not message.get("photo"):
+            _safe("sendMessage", data={"chat_id": chat_id, "text": "Send a photo, or send /done when finished."})
+            return
+        staged_paths = json.loads(image_add_request["image_paths"] or "[]")
+        with connect() as con:
+            story = con.execute(
+                "SELECT * FROM stories WHERE id=? AND status='pending'",
+                (image_add_request["story_id"],),
+            ).fetchone()
+        if not story:
+            _safe("sendMessage", data={"chat_id": chat_id, "text": "This post was already handled; no images were added."})
+            return
+        existing_count = 0 if image_add_request["replace"] else len(image_paths(story))
+        if existing_count + len(staged_paths) >= MAX_IMAGES:
+            _safe("sendMessage", data={"chat_id": chat_id, "text": f"A post can have at most {MAX_IMAGES} images."})
+            return
+        try:
+            image_path = _download_replacement_image(message, image_add_request["story_id"])
+        except ValueError as e:
+            _safe("sendMessage", data={"chat_id": chat_id, "text": str(e)})
+            return
+        except httpx.HTTPError:
+            log.exception("Telegram image download failed for story %s", image_add_request["story_id"])
+            _safe("sendMessage", data={"chat_id": chat_id, "text": "Could not download that image from Telegram. Please try again."})
+            return
+        staged_paths.append(image_path)
+        with connect() as con:
+            con.execute(
+                "UPDATE image_add_requests SET image_paths=? WHERE user_id=?",
+                (json.dumps(staged_paths), user_id),
+            )
+        _safe("sendMessage", data={
+            "chat_id": chat_id,
+            "text": f"Received image {existing_count + len(staged_paths)} of {MAX_IMAGES}. Send more photos, then /done to update the preview.",
+        })
         return
     if image_request and str(chat_id) == str(image_request["chat_id"]):
         try:
@@ -246,7 +370,7 @@ def _handle_message(cfg: Config, message: dict):
             return
         with connect() as con:
             cur = con.execute(
-                "UPDATE stories SET image_path=? WHERE id=? AND status='pending'",
+                "UPDATE stories SET image_path=?, image_paths='[]' WHERE id=? AND status='pending'",
                 (image_path, image_request["story_id"]),
             )
             story = con.execute("SELECT * FROM stories WHERE id=?", (image_request["story_id"],)).fetchone()
@@ -255,17 +379,10 @@ def _handle_message(cfg: Config, message: dict):
         if cur.rowcount != 1 or not story:
             _safe("sendMessage", data={"chat_id": chat_id, "text": "This post was already handled; the image was not applied."})
             return
-        _delete_approval_messages(
-            image_request["story_id"], {"chat": {"id": chat_id}}, story["approval_msg_id"]
+        _refresh_approval_preview(
+            cfg, image_request["story_id"], story, chat_id,
+            f"Story {image_request['story_id']} image was replaced. Please review the updated preview.",
         )
-        with connect() as con:
-            con.execute("DELETE FROM approval_messages WHERE story_id=?", (image_request["story_id"],))
-            con.execute("UPDATE stories SET approval_msg_id=NULL WHERE id=?", (image_request["story_id"],))
-        message_id = send_approval(story, cfg.category_by_id(story["category"]))
-        with connect() as con:
-            con.execute("UPDATE stories SET approval_msg_id=? WHERE id=?",
-                        (message_id, image_request["story_id"]))
-        notify_admins(f"Story {image_request['story_id']} image was replaced. Please review the updated preview.")
         return
     if edit_request and str(chat_id) == str(edit_request["chat_id"]):
         edited_text = text
@@ -285,15 +402,10 @@ def _handle_message(cfg: Config, message: dict):
         if cur.rowcount != 1 or not story:
             _safe("sendMessage", data={"chat_id": chat_id, "text": "This post was already handled; the edit was not saved."})
             return
-        _delete_approval_messages(
-            edit_request["story_id"], {"chat": {"id": chat_id}}, story["approval_msg_id"]
+        _refresh_approval_preview(
+            cfg, edit_request["story_id"], story, chat_id,
+            f"Story {edit_request['story_id']} was edited. Please review the updated preview.",
         )
-        cat = cfg.category_by_id(story["category"])
-        message_id = send_approval(story, cat)
-        with connect() as con:
-            con.execute("UPDATE stories SET approval_msg_id=? WHERE id=?",
-                        (message_id, edit_request["story_id"]))
-        notify_admins(f"Story {edit_request['story_id']} was edited. Please review the updated preview.")
         return
     if not schedule_request or str(chat_id) != str(schedule_request["chat_id"]):
         return
@@ -348,6 +460,54 @@ def _handle_callback(cfg: Config, cb: dict):
             "text": "Send the revised post text in one message. The source attribution and any required disclaimer will be added automatically. Send /cancel to stop editing.",
         })
         return
+    if action == "images":
+        sid = int(cb["data"].split(":")[1])
+        with connect() as con:
+            row = con.execute("SELECT * FROM stories WHERE id=? AND status='pending'", (sid,)).fetchone()
+        if not row:
+            _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Already handled"})
+            return
+        _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Choose an image action"})
+        keyboard = [[
+            {"text": "➕ Add images", "callback_data": f"addimages:{sid}"},
+            {"text": "🔄 Replace all images", "callback_data": f"replaceimages:{sid}"},
+        ]]
+        total = len(image_paths(row))
+        if total > 1:
+            keyboard.append([
+                {"text": f"🗑 Remove #{i + 1}", "callback_data": f"rmimg:{sid}:{i}"} for i in range(total)
+            ])
+        _safe("sendMessage", data={
+            "chat_id": chat_id,
+            "text": "Edit images (numbers follow the album order):",
+            "reply_markup": json.dumps({"inline_keyboard": keyboard}),
+        })
+        return
+    if action == "rmimg":
+        _, sid_text, index_text = cb["data"].split(":")
+        sid, index = int(sid_text), int(index_text)
+        with connect() as con:
+            row = con.execute("SELECT * FROM stories WHERE id=? AND status='pending'", (sid,)).fetchone()
+            if not row:
+                _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Already handled"})
+                return
+            current = image_paths(row)
+            if len(current) < 2 or index >= len(current):
+                _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Cannot remove that image"})
+                return
+            removed = current.pop(index)
+            con.execute(
+                "UPDATE stories SET image_path=?, image_paths=? WHERE id=?",
+                (current[0], json.dumps(current[1:]), sid),
+            )
+            story = con.execute("SELECT * FROM stories WHERE id=?", (sid,)).fetchone()
+        Path(removed).unlink(missing_ok=True)
+        _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Image removed"})
+        _refresh_approval_preview(
+            cfg, sid, story, chat_id,
+            f"Image #{index + 1} removed from story {sid}. Use Edit images → Add images to add new ones.",
+        )
+        return
     if action == "image":
         sid = int(cb["data"].split(":")[1])
         with connect() as con:
@@ -365,6 +525,35 @@ def _handle_callback(cfg: Config, cb: dict):
         _safe("sendMessage", data={
             "chat_id": chat_id,
             "text": "Send the replacement as a photo (JPEG, PNG, or WebP; up to 20 MB). The post stays pending and will be sent for review again. Send /cancel to stop.",
+        })
+        return
+    if action in ("addimages", "replaceimages"):
+        replace = action == "replaceimages"
+        sid = int(cb["data"].split(":")[1])
+        with connect() as con:
+            row = con.execute("SELECT * FROM stories WHERE id=? AND status='pending'", (sid,)).fetchone()
+            if not row:
+                _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Already handled"})
+                return
+            count = 0 if replace else len(image_paths(row))
+            if count >= MAX_IMAGES:
+                _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Maximum image count reached"})
+                return
+            con.execute(
+                """INSERT OR REPLACE INTO image_add_requests
+                   (user_id, story_id, chat_id, created_at, image_paths, replace) VALUES (?, ?, ?, ?, '[]', ?)""",
+                (user_id, sid, str(chat_id), int(time.time()), int(replace)),
+            )
+            con.execute("DELETE FROM image_edit_requests WHERE user_id=?", (user_id,))
+            con.execute("DELETE FROM edit_requests WHERE user_id=?", (user_id,))
+            con.execute("DELETE FROM schedule_requests WHERE user_id=?", (user_id,))
+        _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Send one or more photos"})
+        _safe("sendMessage", data={
+            "chat_id": chat_id,
+            "text": (
+                f"Send the new photos (up to {MAX_IMAGES}); they will replace ALL current images. "
+                if replace else f"Send one or more photos (up to {MAX_IMAGES - count} more). "
+            ) + "You can send them as an album or individually. When finished, send /done. Send /cancel to discard.",
         })
         return
     if action == "day":

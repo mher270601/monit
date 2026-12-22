@@ -9,7 +9,9 @@ from app import scheduling
 from app.cluster import similarity
 from app.config import load_config
 from app.db import connect, init_db
+from app.images import image_paths
 from app.post import build_text
+from app.publishers import platforms
 
 
 def test_similarity():
@@ -72,7 +74,7 @@ def test_send_approval_sends_to_every_admin(monkeypatch, tmp_path):
     assert bot.send_approval(story, cfg.category_by_id(1)) == 1
     assert sent_to == ["123", "456"]
     assert sent_keyboards[0]["inline_keyboard"][0][0]["callback_data"] == "edit:7"
-    assert sent_keyboards[0]["inline_keyboard"][0][1]["callback_data"] == "image:7"
+    assert sent_keyboards[0]["inline_keyboard"][0][1]["callback_data"] == "images:7"
     assert sent_keyboards[0]["inline_keyboard"][1][0]["callback_data"] == "ok:7"
     assert sent_keyboards[0]["inline_keyboard"][1][1]["callback_data"] == "schedule:7"
     with connect() as con:
@@ -320,7 +322,7 @@ def test_replacement_photo_is_validated_and_saved_as_png(monkeypatch, tmp_path):
             return None
 
     monkeypatch.setattr("app.db.DATA_DIR", tmp_path / "db")
-    monkeypatch.setattr(bot, "IMAGE_DIR", tmp_path / "images")
+    monkeypatch.setattr("app.images.IMAGE_DIR", tmp_path / "images")
     monkeypatch.setattr(bot, "_api", lambda method, **kwargs: {"file_path": "photos/photo.jpg"})
     monkeypatch.setattr("app.bot.httpx.get", lambda *args, **kwargs: FakeResponse())
 
@@ -328,7 +330,7 @@ def test_replacement_photo_is_validated_and_saved_as_png(monkeypatch, tmp_path):
         {"photo": [{"file_id": "photo-id"}]}, 15
     )
 
-    assert image_path.endswith("story_15_replacement.png")
+    assert image_path.endswith(".png")
     with Image.open(image_path) as saved:
         assert saved.format == "PNG"
         assert saved.size == (20, 10)
@@ -341,6 +343,333 @@ def test_replacement_image_requires_photo_upload():
         assert "as a photo" in str(exc)
     else:
         raise AssertionError("Missing photo should be rejected")
+
+
+def test_image_paths_preserves_legacy_and_appends_unique_paths():
+    assert image_paths({"image_path": "one.png"}) == ["one.png"]
+    assert image_paths({
+        "image_path": "one.png",
+        "image_paths": json.dumps(["two.png", "one.png", "three.png"]),
+    }) == ["one.png", "two.png", "three.png"]
+
+
+def test_approval_preview_sends_album_and_persists_all_message_ids(monkeypatch, tmp_path):
+    images = []
+    for name in ("one.png", "two.png"):
+        path = tmp_path / name
+        path.write_bytes(b"image")
+        images.append(str(path))
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path / "db")
+    init_db()
+    monkeypatch.setattr(bot, "admin_chat_ids", lambda: ["123"])
+    calls = []
+
+    def fake_api(method, **kwargs):
+        calls.append((method, kwargs))
+        if method == "sendMediaGroup":
+            return [{"message_id": 41}, {"message_id": 42}]
+        return {"message_id": 43}
+
+    monkeypatch.setattr(bot, "_api", fake_api)
+    story = {
+        "id": 16,
+        "image_path": images[0],
+        "image_paths": json.dumps([images[1]]),
+        "headline": "Headline",
+        "hook": "Hook",
+        "sources": "[]",
+        "unconfirmed": 0,
+        "confidence": 0.9,
+    }
+
+    assert bot.send_approval(story, load_config().category_by_id(1)) == 43
+    assert [method for method, _ in calls] == ["sendMediaGroup", "sendMessage"]
+    media = json.loads(calls[0][1]["data"]["media"])
+    assert len(media) == 2
+    with connect() as con:
+        row = con.execute(
+            "SELECT message_id, message_ids FROM approval_messages WHERE story_id=16"
+        ).fetchone()
+    assert row["message_id"] == 43
+    assert json.loads(row["message_ids"]) == [41, 42, 43]
+
+
+def test_delete_album_preview_removes_all_preview_messages(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path)
+    init_db()
+    with connect() as con:
+        con.execute(
+            """INSERT INTO approval_messages (story_id, chat_id, message_id, message_ids)
+               VALUES (17, '123', 53, '[51, 52, 53]')"""
+        )
+    calls = []
+    monkeypatch.setattr(bot, "_safe", lambda method, **kwargs: calls.append((method, kwargs)))
+
+    bot._delete_approval_messages(17, {"chat": {"id": 123}}, None)
+
+    assert calls == [("deleteMessages", {
+        "data": {"chat_id": "123", "message_ids": "[51, 52, 53]"}
+    })]
+
+
+def test_add_images_commits_staged_images_on_done(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path)
+    init_db()
+    with connect() as con:
+        con.execute(
+            """INSERT INTO stories
+               (id, category, status, headline, hook, sources, image_path, approval_msg_id)
+               VALUES (18, 1, 'pending', 'Headline', 'Hook', '[]', 'first.png', 61)"""
+        )
+        con.execute(
+            """INSERT INTO image_add_requests (user_id, story_id, chat_id, created_at, image_paths)
+               VALUES ('123', 18, '123', 1, '["second.png", "third.png"]')"""
+        )
+        con.execute(
+            "INSERT INTO approval_messages (story_id, chat_id, message_id) VALUES (18, '123', 61)"
+        )
+    monkeypatch.setattr(bot, "admin_chat_ids", lambda: ["123"])
+    monkeypatch.setattr(bot, "_safe", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bot, "_delete_approval_messages", lambda *args: None)
+    monkeypatch.setattr(bot, "send_approval", lambda story, cat: 62)
+    monkeypatch.setattr(bot, "notify_admins", lambda text: None)
+
+    bot._handle_message(load_config(), {
+        "from": {"id": 123},
+        "chat": {"id": 123},
+        "text": "/done",
+    })
+
+    with connect() as con:
+        story = con.execute("SELECT image_path, image_paths, status FROM stories WHERE id=18").fetchone()
+        request = con.execute("SELECT 1 FROM image_add_requests WHERE user_id='123'").fetchone()
+    assert story["status"] == "pending"
+    assert image_paths(story) == ["first.png", "second.png", "third.png"]
+    assert request is None
+
+
+def test_replace_images_swaps_all_images_on_done(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path)
+    init_db()
+    with connect() as con:
+        con.execute(
+            """INSERT INTO stories
+               (id, category, status, headline, hook, sources, image_path, image_paths, approval_msg_id)
+               VALUES (20, 1, 'pending', 'Headline', 'Hook', '[]', 'old1.png', '["old2.png"]', 64)"""
+        )
+        con.execute(
+            """INSERT INTO image_add_requests (user_id, story_id, chat_id, created_at, image_paths, replace)
+               VALUES ('123', 20, '123', 1, '["new1.png", "new2.png"]', 1)"""
+        )
+    monkeypatch.setattr(bot, "admin_chat_ids", lambda: ["123"])
+    monkeypatch.setattr(bot, "_safe", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bot, "_delete_approval_messages", lambda *args: None)
+    monkeypatch.setattr(bot, "send_approval", lambda story, cat: 65)
+    monkeypatch.setattr(bot, "notify_admins", lambda text: None)
+
+    bot._handle_message(load_config(), {"from": {"id": 123}, "chat": {"id": 123}, "text": "/done"})
+
+    with connect() as con:
+        story = con.execute("SELECT image_path, image_paths FROM stories WHERE id=20").fetchone()
+    assert image_paths(story) == ["new1.png", "new2.png"]
+
+
+def test_remove_image_keeps_the_others(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path)
+    init_db()
+    with connect() as con:
+        con.execute(
+            """INSERT INTO stories
+               (id, category, status, headline, hook, sources, image_path, image_paths, approval_msg_id)
+               VALUES (21, 1, 'pending', 'Headline', 'Hook', '[]', 'a.png', '["b.png"]', 66)"""
+        )
+    monkeypatch.setattr(bot, "_safe", lambda *args, **kwargs: None)
+    monkeypatch.setattr(bot, "admin_chat_ids", lambda: ["123"])
+    refreshed = []
+    monkeypatch.setattr(bot, "_refresh_approval_preview", lambda *args: refreshed.append(args))
+    bot._handle_callback(load_config(), {
+        "id": "cb", "data": "rmimg:21:0", "from": {"id": 123},
+        "message": {"chat": {"id": 123}, "message_id": 1},
+    })
+    with connect() as con:
+        story = con.execute("SELECT image_path, image_paths FROM stories WHERE id=21").fetchone()
+    assert image_paths(story) == ["b.png"]
+    assert refreshed
+
+
+def test_add_images_collects_uploaded_photos_until_done(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path)
+    init_db()
+    with connect() as con:
+        con.execute(
+            """INSERT INTO stories
+               (id, category, status, headline, hook, sources, image_path, approval_msg_id)
+               VALUES (19, 1, 'pending', 'Headline', 'Hook', '[]', 'first.png', 63)"""
+        )
+        con.execute(
+            """INSERT INTO image_add_requests (user_id, story_id, chat_id, created_at)
+               VALUES ('123', 19, '123', 1)"""
+        )
+    monkeypatch.setattr(bot, "admin_chat_ids", lambda: ["123"])
+    monkeypatch.setattr(bot, "_download_replacement_image", lambda message, story_id: "second.png")
+    monkeypatch.setattr(bot, "_safe", lambda *args, **kwargs: None)
+
+    bot._handle_message(load_config(), {
+        "from": {"id": 123},
+        "chat": {"id": 123},
+        "photo": [{"file_id": "photo-id"}],
+    })
+
+    with connect() as con:
+        request = con.execute(
+            "SELECT image_paths FROM image_add_requests WHERE user_id='123'"
+        ).fetchone()
+    assert json.loads(request["image_paths"]) == ["second.png"]
+
+
+def test_add_images_rejects_more_than_platform_common_limit():
+    try:
+        image_paths({
+            "image_path": "one.png",
+            "image_paths": json.dumps([f"{index}.png" for index in range(10)]),
+        })
+    except ValueError as exc:
+        assert "at most 10 images" in str(exc)
+    else:
+        raise AssertionError("More than 10 images should be rejected")
+
+
+def test_telegram_publisher_sends_multiple_images_as_album(monkeypatch, tmp_path):
+    paths = []
+    for name in ("first.png", "second.png"):
+        path = tmp_path / name
+        path.write_bytes(b"image")
+        paths.append(str(path))
+    calls = []
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"result": [{"message_id": 71}, {"message_id": 72}]}
+
+    monkeypatch.setattr(platforms, "env", lambda key: {
+        "TELEGRAM_BOT_TOKEN": "bot-token",
+        "TELEGRAM_CHANNEL": "@channel",
+    }.get(key, ""))
+    monkeypatch.setattr(platforms.httpx, "post", lambda *args, **kwargs: calls.append((args, kwargs)) or Response())
+    story = {
+        "image_path": paths[0],
+        "image_paths": json.dumps(paths[1:]),
+        "headline": "Headline",
+        "hook": "Hook",
+        "sources": "[]",
+    }
+
+    result = platforms.telegram(story, load_config().category_by_id(1))
+
+    assert result == "messages 71, 72"
+    assert calls[0][0][0].endswith("/sendMediaGroup")
+    media = json.loads(calls[0][1]["data"]["media"])
+    assert len(media) == 2
+    assert "caption" in media[0]
+    assert "caption" not in media[1]
+
+
+def test_facebook_publisher_attaches_multiple_uploaded_photos(monkeypatch, tmp_path):
+    paths = []
+    for name in ("first.png", "second.png"):
+        path = tmp_path / name
+        path.write_bytes(b"image")
+        paths.append(str(path))
+    calls = []
+
+    class Response:
+        def __init__(self, value):
+            self.value = value
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self.value
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        if url.endswith("/photos"):
+            return Response({"id": f"photo-{len(calls)}"})
+        return Response({"id": "post-73"})
+
+    monkeypatch.setattr(platforms, "env", lambda key: {
+        "FB_PAGE_ID": "page-id",
+        "FB_PAGE_TOKEN": "page-token",
+    }.get(key, ""))
+    monkeypatch.setattr(platforms.httpx, "post", fake_post)
+    story = {
+        "image_path": paths[0],
+        "image_paths": json.dumps(paths[1:]),
+        "headline": "Headline",
+        "hook": "Hook",
+        "sources": "[]",
+    }
+
+    assert platforms.facebook(story, load_config().category_by_id(1)) == "post post-73"
+    feed_call = calls[-1]
+    assert feed_call[0].endswith("/feed")
+    assert json.loads(feed_call[1]["data"]["attached_media[0]"]) == {"media_fbid": "photo-1"}
+    assert json.loads(feed_call[1]["data"]["attached_media[1]"]) == {"media_fbid": "photo-2"}
+
+
+def test_instagram_publisher_creates_carousel(monkeypatch, tmp_path):
+    paths = []
+    for name, color in (("first.png", "red"), ("second.png", "blue")):
+        path = tmp_path / name
+        Image.new("RGB", (20, 20), color).save(path)
+        paths.append(str(path))
+    calls = []
+
+    class Response:
+        def __init__(self, value):
+            self.value = value
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self.value
+
+    def fake_post(url, **kwargs):
+        calls.append((url, kwargs))
+        if url.endswith("/media"):
+            data = kwargs["data"]
+            if data.get("is_carousel_item"):
+                return Response({"id": f"child-{len([c for c in calls if c[0].endswith('/media')])}"})
+            return Response({"id": "carousel-74"})
+        if url.endswith("/media_publish"):
+            return Response({"id": "published-75"})
+        raise AssertionError(url)
+
+    monkeypatch.setattr(platforms, "env", lambda key: {
+        "FB_PAGE_TOKEN": "page-token",
+        "IG_USER_ID": "ig-id",
+    }.get(key, ""))
+    monkeypatch.setattr(platforms, "_public_image_url", lambda path, token: f"https://example.test/{path.name}")
+    monkeypatch.setattr(platforms, "_wait_for_container", lambda container, token: None)
+    monkeypatch.setattr(platforms.httpx, "post", fake_post)
+    story = {
+        "image_path": paths[0],
+        "image_paths": json.dumps(paths[1:]),
+        "headline": "Headline",
+        "hook": "Hook",
+        "sources": "[]",
+    }
+
+    assert platforms.instagram(story, load_config().category_by_id(1)) == "media published-75"
+    child_calls = [call for call in calls if call[0].endswith("/media") and call[1]["data"].get("is_carousel_item")]
+    carousel_call = [call for call in calls if call[0].endswith("/media") and call[1]["data"].get("media_type") == "CAROUSEL"][0]
+    assert len(child_calls) == 2
+    assert carousel_call[1]["data"]["children"] == "child-1,child-2"
 
 
 def test_schedule_slot_callback_records_explicit_schedule(monkeypatch, tmp_path):

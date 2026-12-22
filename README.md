@@ -27,6 +27,9 @@ approve or schedule it. Source attribution and required category disclaimers are
 automatically. Send `/cancel` to leave an edit or custom-time entry.
 Admins can also select **Replace image**, send a JPEG, PNG, or WebP photo (up to 20 MB), and review
 the refreshed preview before approving or scheduling.
+**Edit images** opens a menu with **Add images** and **Replace all with one**. Use **Add images** to upload additional photos, either as a Telegram album or one at a time, then send
+`/done` to save and review them. A post supports up to 10 images. Telegram, Facebook, and Instagram
+publish the full set; the existing X adapter continues to attach only the first image.
 
 To read Telegram channels, set `TELEGRAM_API_ID/HASH`, add channels to `telegram_channels`, and run
 `python -m app.main tg-login` once (`data/` keeps the session).

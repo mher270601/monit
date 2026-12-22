@@ -1,4 +1,7 @@
+import json
 import textwrap
+import uuid
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -11,6 +14,39 @@ FONTS = [
     "C:/Windows/Fonts/arialbd.ttf",
     "DejaVuSans-Bold.ttf",
 ]
+MAX_IMAGES = 10
+MAX_IMAGE_FILE_BYTES = 10 * 1024 * 1024
+
+
+def image_paths(story) -> list[str]:
+    try:
+        extra = json.loads(story["image_paths"] or "[]")
+    except (KeyError, TypeError, json.JSONDecodeError):
+        extra = []
+    if not isinstance(extra, list):
+        extra = []
+    primary = story["image_path"]
+    paths = [primary] if primary else []
+    for path in extra:
+        if isinstance(path, str) and path and path not in paths:
+            paths.append(path)
+    if len(paths) > MAX_IMAGES:
+        raise ValueError(f"A post can have at most {MAX_IMAGES} images")
+    return paths
+
+
+def save_uploaded_image(image: Image.Image, story_id: int) -> str:
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    target = IMAGE_DIR / f"story_{story_id}_{uuid.uuid4().hex}.png"
+    temporary = target.with_suffix(".tmp.png")
+    try:
+        image.save(temporary, format="PNG")
+        if temporary.stat().st_size > MAX_IMAGE_FILE_BYTES:
+            raise ValueError("The processed image is too large; use a smaller photo.")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return str(target)
 
 
 def _font(size: int):

@@ -39,6 +39,8 @@ rss:
   - {name: Reuters World, url: "https://news.google.com/rss/search?q=site:reuters.com+world&hl=en-US&gl=US&ceid=US:en"}
   - {name: BBC World, url: "https://feeds.bbci.co.uk/news/world/rss.xml"}
   - {name: Defense News, url: "https://www.defensenews.com/arc/outboundfeeds/rss/?outputType=xml"}
+  - {name: CS Hub, url: "https://www.cshub.com/rss/reports"}
+
 
 # Public Telegram channels (usernames without @); needs TELEGRAM_API_ID/HASH
 telegram_channels: []
