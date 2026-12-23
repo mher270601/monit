@@ -41,7 +41,15 @@ CREATE TABLE IF NOT EXISTS image_edit_requests (
 );
 CREATE TABLE IF NOT EXISTS image_add_requests (
   user_id TEXT PRIMARY KEY, story_id INTEGER NOT NULL, chat_id TEXT NOT NULL, created_at INTEGER NOT NULL,
-  image_paths TEXT NOT NULL DEFAULT '[]', replace INTEGER NOT NULL DEFAULT 0
+  image_paths TEXT NOT NULL DEFAULT '[]', replace INTEGER NOT NULL DEFAULT 0,
+  target_indices TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS image_selection_requests (
+  user_id TEXT PRIMARY KEY, story_id INTEGER NOT NULL, chat_id TEXT NOT NULL,
+  action TEXT NOT NULL, selected_indices TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS llm_request_usage (
+  quota_day TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 """
@@ -70,6 +78,8 @@ def init_db():
         add_columns = {row["name"] for row in con.execute("PRAGMA table_info(image_add_requests)")}
         if "replace" not in add_columns:
             con.execute("ALTER TABLE image_add_requests ADD COLUMN replace INTEGER NOT NULL DEFAULT 0")
+        if "target_indices" not in add_columns:
+            con.execute("ALTER TABLE image_add_requests ADD COLUMN target_indices TEXT NOT NULL DEFAULT '[]'")
         approval_columns = {row["name"] for row in con.execute("PRAGMA table_info(approval_messages)")}
         if "message_ids" not in approval_columns:
             con.execute("ALTER TABLE approval_messages ADD COLUMN message_ids TEXT NOT NULL DEFAULT '[]'")
@@ -77,3 +87,17 @@ def init_db():
 
 def now() -> float:
     return time.time()
+
+
+def reserve_llm_request(quota_day: str, daily_limit: int) -> bool:
+    with connect() as con:
+        con.execute(
+            "INSERT OR IGNORE INTO llm_request_usage (quota_day, attempts) VALUES (?, 0)",
+            (quota_day,),
+        )
+        cur = con.execute(
+            """UPDATE llm_request_usage SET attempts=attempts+1
+               WHERE quota_day=? AND attempts < ?""",
+            (quota_day, daily_limit),
+        )
+    return cur.rowcount == 1

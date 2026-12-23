@@ -10,6 +10,13 @@ then publishes to Telegram, X, Facebook and Instagram.
 3. Local test: `pip install -r requirements.txt && python -m app.main once`
 4. Server: `docker compose up -d --build`
 
+`interval_minutes` controls the polling cadence. `max_items_per_cycle` caps new items classified
+per cycle. `max_llm_requests_per_day` caps Gemini HTTP attempts across the app, including retries
+and fallback models; its counter resets at midnight Pacific time. The 400/day default is an
+app-side safety cap; Gemini quotas vary by model, project, and tier, so confirm the active limit
+in AI Studio and leave room for other project traffic. `story_ttl_hours` controls source recency
+and how long incomplete stories remain eligible for verification.
+
 Set `TELEGRAM_ADMIN_CHAT_IDS` to a comma-separated list of numeric Telegram user IDs, for example
 `123456789,987654321`. Each admin must start a private chat with the bot using `/start`. Any configured
 admin can approve or reject a story; the first action wins. `TELEGRAM_ADMIN_CHAT_ID` remains supported
@@ -27,9 +34,12 @@ approve or schedule it. Source attribution and required category disclaimers are
 automatically. Send `/cancel` to leave an edit or custom-time entry.
 Admins can also select **Replace image**, send a JPEG, PNG, or WebP photo (up to 20 MB), and review
 the refreshed preview before approving or scheduling.
-**Edit images** opens a menu with **Add images** and **Replace all with one**. Use **Add images** to upload additional photos, either as a Telegram album or one at a time, then send
-`/done` to save and review them. A post supports up to 10 images. Telegram, Facebook, and Instagram
-publish the full set; the existing X adapter continues to attach only the first image.
+**Edit images** opens a menu with **Add images**, **Replace all images**, **Replace images**, and
+**Remove images**. The replace and remove actions let you select individual photos. For selected
+replacements, send one replacement photo per selected image in the displayed order, then send
+`/done` to save and review them. **Add images** accepts a Telegram album or individual photos; send
+`/done` to finish. A post supports up to 10 images and must retain at least one. Telegram, Facebook,
+and Instagram publish the full set; the existing X adapter continues to attach only the first image.
 
 To read Telegram channels, set `TELEGRAM_API_ID/HASH`, add channels to `telegram_channels`, and run
 `python -m app.main tg-login` once (`data/` keeps the session).

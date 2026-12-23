@@ -1,6 +1,7 @@
-interval_minutes: 12
-max_items_per_cycle: 15      # LLM calls are rate limited on free tier
-story_ttl_hours: 48
+interval_minutes: 30
+max_items_per_cycle: 4
+max_llm_requests_per_day: 400  # Keep below the active project/model quota
+story_ttl_hours: 24
 llm_model: gemini-3.5-flash-lite
 schedule_timezone: Asia/Yerevan
 publishing_slots: ["09:00", "12:00", "15:00", "18:00", "21:00"]

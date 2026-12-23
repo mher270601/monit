@@ -10,6 +10,7 @@ from app.cluster import similarity
 from app.config import load_config
 from app.db import connect, init_db
 from app.images import image_paths
+from app.llm import DailyQuotaExceeded, LLM
 from app.post import build_text
 from app.publishers import platforms
 
@@ -43,6 +44,35 @@ def test_admin_chat_ids_reject_invalid_values(monkeypatch):
         assert "numeric Telegram user IDs" in str(exc)
     else:
         raise AssertionError("Invalid admin IDs should fail")
+
+
+def test_llm_request_budget_counts_fallback_http_attempts(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path)
+    init_db()
+    requests = []
+
+    class UnavailableResponse:
+        status_code = 503
+        text = "temporarily unavailable"
+
+    monkeypatch.setattr(
+        "app.llm.httpx.post",
+        lambda url, **kwargs: requests.append(url) or UnavailableResponse(),
+    )
+    monkeypatch.setattr("app.llm.time.sleep", lambda seconds: None)
+    llm = LLM("primary-model", max_requests_per_day=2)
+
+    try:
+        llm.json("test prompt", retries=1)
+    except DailyQuotaExceeded:
+        pass
+    else:
+        raise AssertionError("The daily Gemini request budget should stop fallback attempts")
+
+    with connect() as con:
+        used = con.execute("SELECT SUM(attempts) AS attempts FROM llm_request_usage").fetchone()["attempts"]
+    assert len(requests) == 2
+    assert used == 2
 
 
 def test_send_approval_sends_to_every_admin(monkeypatch, tmp_path):
@@ -495,6 +525,129 @@ def test_remove_image_keeps_the_others(monkeypatch, tmp_path):
         story = con.execute("SELECT image_path, image_paths FROM stories WHERE id=21").fetchone()
     assert image_paths(story) == ["b.png"]
     assert refreshed
+
+
+def test_edit_images_menu_shows_add_replace_and_remove_options(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path)
+    init_db()
+    with connect() as con:
+        con.execute(
+            """INSERT INTO stories
+               (id, category, status, headline, hook, sources, image_path, image_paths)
+               VALUES (22, 1, 'pending', 'Headline', 'Hook', '[]', 'a.png', '["b.png"]')"""
+        )
+    calls = []
+    monkeypatch.setattr(bot, "_safe", lambda method, **kw: calls.append((method, kw)))
+    monkeypatch.setattr(bot, "admin_chat_ids", lambda: ["123"])
+
+    bot._handle_callback(load_config(), {
+        "id": "cb", "data": "images:22", "from": {"id": 123},
+        "message": {"chat": {"id": 123}, "message_id": 1},
+    })
+
+    keyboard = json.loads(calls[-1][1]["data"]["reply_markup"])["inline_keyboard"]
+    assert [button["callback_data"].split(":")[0] for row in keyboard for button in row] == [
+        "addimages", "replaceimages", "selectreplace", "selectremove",
+    ]
+
+
+def test_selected_images_can_be_replaced_without_changing_album_order(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path)
+    init_db()
+    with connect() as con:
+        con.execute(
+            """INSERT INTO stories
+               (id, category, status, headline, hook, sources, image_path, image_paths)
+               VALUES (23, 1, 'pending', 'Headline', 'Hook', '[]', 'old1.png', '["keep.png", "old3.png"]')"""
+        )
+    monkeypatch.setattr(bot, "admin_chat_ids", lambda: ["123"])
+    monkeypatch.setattr(bot, "_safe", lambda *args, **kwargs: None)
+    replacement_paths = iter(["new1.png", "new3.png"])
+    monkeypatch.setattr(bot, "_download_replacement_image", lambda message, story_id: next(replacement_paths))
+    refreshed = []
+    monkeypatch.setattr(bot, "_refresh_approval_preview", lambda *args: refreshed.append(args))
+    callback_base = {
+        "from": {"id": 123},
+        "message": {"chat": {"id": 123}, "message_id": 1},
+    }
+
+    for callback_data in ("selectreplace:23", "imgsel:23:replace:0", "imgsel:23:replace:2", "imgapply:23"):
+        bot._handle_callback(load_config(), dict(callback_base, id="cb", data=callback_data))
+
+    with connect() as con:
+        request = con.execute(
+            "SELECT target_indices FROM image_add_requests WHERE user_id='123'"
+        ).fetchone()
+    assert json.loads(request["target_indices"]) == [0, 2]
+
+    for _ in range(2):
+        bot._handle_message(load_config(), {
+            "from": {"id": 123}, "chat": {"id": 123}, "photo": [{"file_id": "photo"}],
+        })
+    bot._handle_message(load_config(), {
+        "from": {"id": 123}, "chat": {"id": 123}, "text": "/done",
+    })
+
+    with connect() as con:
+        story = con.execute("SELECT image_path, image_paths FROM stories WHERE id=23").fetchone()
+    assert image_paths(story) == ["new1.png", "keep.png", "new3.png"]
+    assert refreshed
+
+
+def test_selected_images_can_be_removed_together(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path)
+    init_db()
+    with connect() as con:
+        con.execute(
+            """INSERT INTO stories
+               (id, category, status, headline, hook, sources, image_path, image_paths)
+               VALUES (24, 1, 'pending', 'Headline', 'Hook', '[]', 'a.png', '["b.png", "c.png", "d.png"]')"""
+        )
+    monkeypatch.setattr(bot, "admin_chat_ids", lambda: ["123"])
+    monkeypatch.setattr(bot, "_safe", lambda *args, **kwargs: None)
+    refreshed = []
+    monkeypatch.setattr(bot, "_refresh_approval_preview", lambda *args: refreshed.append(args))
+    callback_base = {
+        "from": {"id": 123},
+        "message": {"chat": {"id": 123}, "message_id": 1},
+    }
+
+    for callback_data in ("selectremove:24", "imgsel:24:remove:0", "imgsel:24:remove:2", "imgapply:24"):
+        bot._handle_callback(load_config(), dict(callback_base, id="cb", data=callback_data))
+
+    with connect() as con:
+        story = con.execute("SELECT image_path, image_paths FROM stories WHERE id=24").fetchone()
+    assert image_paths(story) == ["b.png", "d.png"]
+    assert refreshed
+
+
+def test_selected_remove_requires_at_least_one_image_to_remain(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path)
+    init_db()
+    with connect() as con:
+        con.execute(
+            """INSERT INTO stories
+               (id, category, status, headline, hook, sources, image_path, image_paths)
+               VALUES (25, 1, 'pending', 'Headline', 'Hook', '[]', 'a.png', '["b.png"]')"""
+        )
+    calls = []
+    monkeypatch.setattr(bot, "admin_chat_ids", lambda: ["123"])
+    monkeypatch.setattr(bot, "_safe", lambda method, **kw: calls.append((method, kw)))
+    callback_base = {
+        "from": {"id": 123},
+        "message": {"chat": {"id": 123}, "message_id": 1},
+    }
+
+    for callback_data in ("selectremove:25", "imgsel:25:remove:0", "imgsel:25:remove:1", "imgapply:25"):
+        bot._handle_callback(load_config(), dict(callback_base, id="cb", data=callback_data))
+
+    with connect() as con:
+        story = con.execute("SELECT image_path, image_paths FROM stories WHERE id=25").fetchone()
+    assert image_paths(story) == ["a.png", "b.png"]
+    assert any(
+        method == "answerCallbackQuery" and kw["data"]["text"] == "Keep at least one image"
+        for method, kw in calls
+    )
 
 
 def test_add_images_collects_uploaded_photos_until_done(monkeypatch, tmp_path):

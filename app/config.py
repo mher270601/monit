@@ -27,9 +27,10 @@ class Category:
 
 @dataclass
 class Config:
-    interval_minutes: int = 12
-    max_items_per_cycle: int = 15
-    story_ttl_hours: int = 48
+    interval_minutes: int = 30
+    max_items_per_cycle: int = 4
+    max_llm_requests_per_day: int = 400
+    story_ttl_hours: int = 24
     llm_model: str = "gemini-3.5-flash-lite"
     categories: dict = field(default_factory=dict)
     publish_to: list = field(default_factory=lambda: ["telegram"])
@@ -47,6 +48,8 @@ def load_config(path: Path | None = None) -> Config:
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     cats = {n: Category(name=n, **c) for n, c in raw.pop("categories").items()}
     cfg = Config(categories=cats, **raw)
+    if cfg.max_llm_requests_per_day < 1:
+        raise ValueError("max_llm_requests_per_day must be positive")
     try:
         ZoneInfo(cfg.schedule_timezone)
     except ZoneInfoNotFoundError as e:

@@ -251,6 +251,24 @@ def _schedule_story(cfg: Config, story_id: int, scheduled_at: int, timezone: str
     return True
 
 
+def _image_selection_keyboard(story_id: int, paths: list[str], action: str, selected: list[int]) -> dict:
+    label = "Replace" if action == "replace" else "Remove"
+    buttons = [
+        {
+            "text": f"{'✅ ' if index in selected else ''}{label} #{index + 1}",
+            "callback_data": f"imgsel:{story_id}:{action}:{index}",
+        }
+        for index in range(len(paths))
+    ]
+    rows = [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
+    action_label = "Replace selected" if action == "replace" else "Remove selected"
+    rows.append([
+        {"text": action_label, "callback_data": f"imgapply:{story_id}"},
+        {"text": "Cancel", "callback_data": f"imgcancel:{story_id}"},
+    ])
+    return {"inline_keyboard": rows}
+
+
 def _handle_message(cfg: Config, message: dict):
     user_id = str(message.get("from", {}).get("id", ""))
     if user_id not in admin_chat_ids():
@@ -259,13 +277,17 @@ def _handle_message(cfg: Config, message: dict):
     text = (message.get("text") or "").strip()
     with connect() as con:
         image_add_request = con.execute(
-            "SELECT story_id, chat_id, image_paths, replace FROM image_add_requests WHERE user_id=?", (user_id,)
+            "SELECT story_id, chat_id, image_paths, replace, target_indices FROM image_add_requests WHERE user_id=?",
+            (user_id,),
         ).fetchone()
         edit_request = con.execute(
             "SELECT story_id, chat_id FROM edit_requests WHERE user_id=?", (user_id,)
         ).fetchone()
         image_request = con.execute(
             "SELECT story_id, chat_id FROM image_edit_requests WHERE user_id=?", (user_id,)
+        ).fetchone()
+        image_selection_request = con.execute(
+            "SELECT story_id, chat_id FROM image_selection_requests WHERE user_id=?", (user_id,)
         ).fetchone()
         schedule_request = con.execute(
             "SELECT story_id, chat_id FROM schedule_requests WHERE user_id=?", (user_id,)
@@ -274,6 +296,7 @@ def _handle_message(cfg: Config, message: dict):
         (edit_request and str(chat_id) == str(edit_request["chat_id"]))
         or (image_request and str(chat_id) == str(image_request["chat_id"]))
         or (image_add_request and str(chat_id) == str(image_add_request["chat_id"]))
+        or (image_selection_request and str(chat_id) == str(image_selection_request["chat_id"]))
         or (schedule_request and str(chat_id) == str(schedule_request["chat_id"]))
     ):
         for staged_path in json.loads(image_add_request["image_paths"] or "[]") if image_add_request else []:
@@ -282,6 +305,7 @@ def _handle_message(cfg: Config, message: dict):
             con.execute("DELETE FROM edit_requests WHERE user_id=?", (user_id,))
             con.execute("DELETE FROM image_edit_requests WHERE user_id=?", (user_id,))
             con.execute("DELETE FROM image_add_requests WHERE user_id=?", (user_id,))
+            con.execute("DELETE FROM image_selection_requests WHERE user_id=?", (user_id,))
             con.execute("DELETE FROM schedule_requests WHERE user_id=?", (user_id,))
         _safe("sendMessage", data={"chat_id": chat_id, "text": "Cancelled."})
         return
@@ -290,6 +314,13 @@ def _handle_message(cfg: Config, message: dict):
             staged_paths = json.loads(image_add_request["image_paths"] or "[]")
             if not staged_paths:
                 _safe("sendMessage", data={"chat_id": chat_id, "text": "No images received. Send photos first, or use /cancel."})
+                return
+            target_indices = json.loads(image_add_request["target_indices"] or "[]")
+            if target_indices and len(staged_paths) != len(target_indices):
+                _safe("sendMessage", data={
+                    "chat_id": chat_id,
+                    "text": f"Send exactly {len(target_indices)} replacement photos in the selected order; received {len(staged_paths)}. Send more photos or /cancel.",
+                })
                 return
             with connect() as con:
                 story = con.execute(
@@ -301,11 +332,25 @@ def _handle_message(cfg: Config, message: dict):
                     _safe("sendMessage", data={"chat_id": chat_id, "text": "This post was already handled; images were not added."})
                     return
                 current = [] if image_add_request["replace"] else image_paths(story)
-                combined = current + [path for path in staged_paths if path not in current]
+                if target_indices:
+                    if any(index < 0 or index >= len(current) for index in target_indices):
+                        con.execute("DELETE FROM image_add_requests WHERE user_id=?", (user_id,))
+                        _safe("sendMessage", data={
+                            "chat_id": chat_id,
+                            "text": "The image list changed while you were editing. Please start the replacement again.",
+                        })
+                        return
+                    combined = list(current)
+                    for index, path in zip(target_indices, staged_paths):
+                        combined[index] = path
+                    removed_paths = [current[index] for index in target_indices]
+                else:
+                    combined = current + [path for path in staged_paths if path not in current]
+                    removed_paths = current if image_add_request["replace"] else []
                 if len(combined) > MAX_IMAGES:
                     _safe("sendMessage", data={"chat_id": chat_id, "text": f"A post can have at most {MAX_IMAGES} images."})
                     return
-                if image_add_request["replace"]:
+                if image_add_request["replace"] or target_indices:
                     con.execute(
                         "UPDATE stories SET image_path=?, image_paths=? WHERE id=? AND status='pending'",
                         (combined[0], json.dumps(combined[1:]), image_add_request["story_id"]),
@@ -317,9 +362,16 @@ def _handle_message(cfg: Config, message: dict):
                     )
                 con.execute("DELETE FROM image_add_requests WHERE user_id=?", (user_id,))
                 story = con.execute("SELECT * FROM stories WHERE id=?", (image_add_request["story_id"],)).fetchone()
+            for path in removed_paths:
+                if path not in combined:
+                    Path(path).unlink(missing_ok=True)
             _refresh_approval_preview(
                 cfg, image_add_request["story_id"], story, chat_id,
-                f"Images added to story {image_add_request['story_id']}. Please review the updated preview.",
+                (
+                    f"Selected images replaced in story {image_add_request['story_id']}. Please review the updated preview."
+                    if target_indices else
+                    f"Images {'replaced' if image_add_request['replace'] else 'added'} to story {image_add_request['story_id']}. Please review the updated preview."
+                ),
             )
             return
         if not message.get("photo"):
@@ -334,8 +386,12 @@ def _handle_message(cfg: Config, message: dict):
         if not story:
             _safe("sendMessage", data={"chat_id": chat_id, "text": "This post was already handled; no images were added."})
             return
+        target_indices = json.loads(image_add_request["target_indices"] or "[]")
         existing_count = 0 if image_add_request["replace"] else len(image_paths(story))
-        if existing_count + len(staged_paths) >= MAX_IMAGES:
+        if target_indices and len(staged_paths) >= len(target_indices):
+            _safe("sendMessage", data={"chat_id": chat_id, "text": "All selected images have replacements. Send /done to apply them, or /cancel to discard."})
+            return
+        if not target_indices and existing_count + len(staged_paths) >= MAX_IMAGES:
             _safe("sendMessage", data={"chat_id": chat_id, "text": f"A post can have at most {MAX_IMAGES} images."})
             return
         try:
@@ -353,9 +409,21 @@ def _handle_message(cfg: Config, message: dict):
                 "UPDATE image_add_requests SET image_paths=? WHERE user_id=?",
                 (json.dumps(staged_paths), user_id),
             )
+        if target_indices and len(staged_paths) == len(target_indices):
+            receipt = (
+                f"Received replacement {len(staged_paths)} of {len(target_indices)}. "
+                "All selected images are covered; send /done to apply them."
+            )
+        elif target_indices:
+            receipt = (
+                f"Received replacement {len(staged_paths)} of {len(target_indices)}. "
+                "Send the next photo, then /done when all have arrived."
+            )
+        else:
+            receipt = f"Received image {existing_count + len(staged_paths)} of {MAX_IMAGES}. Send more photos, then /done to update the preview."
         _safe("sendMessage", data={
             "chat_id": chat_id,
-            "text": f"Received image {existing_count + len(staged_paths)} of {MAX_IMAGES}. Send more photos, then /done to update the preview.",
+            "text": receipt,
         })
         return
     if image_request and str(chat_id) == str(image_request["chat_id"]):
@@ -431,6 +499,9 @@ def _handle_callback(cfg: Config, cb: dict):
     msg = cb["message"]
     user_id = str(cb["from"]["id"])
     chat_id = msg["chat"]["id"]
+    if action not in {"selectreplace", "selectremove", "imgsel", "imgapply", "imgcancel"}:
+        with connect() as con:
+            con.execute("DELETE FROM image_selection_requests WHERE user_id=?", (user_id,))
     if action == "schedule":
         sid = int(cb["data"].split(":")[1])
         with connect() as con:
@@ -471,17 +542,157 @@ def _handle_callback(cfg: Config, cb: dict):
         keyboard = [[
             {"text": "➕ Add images", "callback_data": f"addimages:{sid}"},
             {"text": "🔄 Replace all images", "callback_data": f"replaceimages:{sid}"},
+        ], [
+            {"text": "🔁 Replace images", "callback_data": f"selectreplace:{sid}"},
+            {"text": "🗑 Remove images", "callback_data": f"selectremove:{sid}"},
         ]]
-        total = len(image_paths(row))
-        if total > 1:
-            keyboard.append([
-                {"text": f"🗑 Remove #{i + 1}", "callback_data": f"rmimg:{sid}:{i}"} for i in range(total)
-            ])
         _safe("sendMessage", data={
             "chat_id": chat_id,
             "text": "Edit images (numbers follow the album order):",
             "reply_markup": json.dumps({"inline_keyboard": keyboard}),
         })
+        return
+    if action in ("selectreplace", "selectremove"):
+        sid = int(cb["data"].split(":")[1])
+        selection_action = "replace" if action == "selectreplace" else "remove"
+        with connect() as con:
+            row = con.execute("SELECT * FROM stories WHERE id=? AND status='pending'", (sid,)).fetchone()
+            if not row:
+                _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Already handled"})
+                return
+            con.execute(
+                """INSERT OR REPLACE INTO image_selection_requests
+                   (user_id, story_id, chat_id, action, selected_indices) VALUES (?, ?, ?, ?, '[]')""",
+                (user_id, sid, str(chat_id), selection_action),
+            )
+            con.execute("DELETE FROM image_add_requests WHERE user_id=?", (user_id,))
+            con.execute("DELETE FROM image_edit_requests WHERE user_id=?", (user_id,))
+            con.execute("DELETE FROM edit_requests WHERE user_id=?", (user_id,))
+            con.execute("DELETE FROM schedule_requests WHERE user_id=?", (user_id,))
+        paths = image_paths(row)
+        _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Select images"})
+        _safe("sendMessage", data={
+            "chat_id": chat_id,
+            "text": (
+                "Select the images to replace. Replacement photos must be sent in the same order as selected:"
+                if selection_action == "replace" else
+                "Select the images to remove. At least one image must remain:"
+            ),
+            "reply_markup": json.dumps(_image_selection_keyboard(sid, paths, selection_action, [])),
+        })
+        return
+    if action == "imgsel":
+        _, sid_text, selection_action, index_text = cb["data"].split(":")
+        sid, index = int(sid_text), int(index_text)
+        with connect() as con:
+            request = con.execute(
+                "SELECT * FROM image_selection_requests WHERE user_id=?", (user_id,)
+            ).fetchone()
+            row = con.execute("SELECT * FROM stories WHERE id=? AND status='pending'", (sid,)).fetchone()
+            if (
+                not request or request["story_id"] != sid
+                or str(chat_id) != str(request["chat_id"])
+                or request["action"] != selection_action
+                or not row
+            ):
+                _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Selection expired"})
+                return
+            paths = image_paths(row)
+            if index < 0 or index >= len(paths):
+                _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Image not found"})
+                return
+            selected = json.loads(request["selected_indices"] or "[]")
+            if index in selected:
+                selected.remove(index)
+            else:
+                selected.append(index)
+            selected.sort()
+            con.execute(
+                "UPDATE image_selection_requests SET selected_indices=? WHERE user_id=?",
+                (json.dumps(selected), user_id),
+            )
+        _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Selection updated"})
+        _safe("editMessageReplyMarkup", data={
+            "chat_id": chat_id,
+            "message_id": msg["message_id"],
+            "reply_markup": json.dumps(_image_selection_keyboard(sid, paths, selection_action, selected)),
+        })
+        return
+    if action == "imgcancel":
+        sid = int(cb["data"].split(":")[1])
+        with connect() as con:
+            con.execute(
+                "DELETE FROM image_selection_requests WHERE user_id=? AND story_id=?",
+                (user_id, sid),
+            )
+        _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Selection cancelled"})
+        _safe("editMessageReplyMarkup", data={
+            "chat_id": chat_id,
+            "message_id": msg["message_id"],
+            "reply_markup": json.dumps({"inline_keyboard": []}),
+        })
+        return
+    if action == "imgapply":
+        sid = int(cb["data"].split(":")[1])
+        with connect() as con:
+            request = con.execute(
+                "SELECT * FROM image_selection_requests WHERE user_id=?", (user_id,)
+            ).fetchone()
+            row = con.execute("SELECT * FROM stories WHERE id=? AND status='pending'", (sid,)).fetchone()
+            if (
+                not request or request["story_id"] != sid
+                or str(chat_id) != str(request["chat_id"]) or not row
+            ):
+                _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Selection expired"})
+                return
+            selected = json.loads(request["selected_indices"] or "[]")
+            current = image_paths(row)
+            if not selected:
+                _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Select at least one image"})
+                return
+            if any(index < 0 or index >= len(current) for index in selected):
+                con.execute("DELETE FROM image_selection_requests WHERE user_id=?", (user_id,))
+                _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "The image list changed"})
+                return
+            if request["action"] == "replace":
+                con.execute(
+                    """INSERT OR REPLACE INTO image_add_requests
+                       (user_id, story_id, chat_id, created_at, image_paths, replace, target_indices)
+                       VALUES (?, ?, ?, ?, '[]', 0, ?)""",
+                    (user_id, sid, str(chat_id), int(time.time()), json.dumps(selected)),
+                )
+                prompt = (
+                    f"Send exactly {len(selected)} replacement photos, in the selected order. "
+                    "Send /done when all have arrived, or /cancel to discard."
+                )
+            else:
+                if len(selected) >= len(current):
+                    _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Keep at least one image"})
+                    return
+                removed = [path for index, path in enumerate(current) if index in selected]
+                remaining = [path for index, path in enumerate(current) if index not in selected]
+                con.execute(
+                    "UPDATE stories SET image_path=?, image_paths=? WHERE id=? AND status='pending'",
+                    (remaining[0], json.dumps(remaining[1:]), sid),
+                )
+                con.execute("DELETE FROM image_selection_requests WHERE user_id=?", (user_id,))
+                row = con.execute("SELECT * FROM stories WHERE id=?", (sid,)).fetchone()
+                prompt = f"Selected images removed from story {sid}. Please review the updated preview."
+        _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Selection applied"})
+        _safe("editMessageReplyMarkup", data={
+            "chat_id": chat_id,
+            "message_id": msg["message_id"],
+            "reply_markup": json.dumps({"inline_keyboard": []}),
+        })
+        if request["action"] == "replace":
+            with connect() as con:
+                con.execute("DELETE FROM image_selection_requests WHERE user_id=?", (user_id,))
+            _safe("sendMessage", data={"chat_id": chat_id, "text": prompt})
+            return
+        for path in removed:
+            if path not in remaining:
+                Path(path).unlink(missing_ok=True)
+        _refresh_approval_preview(cfg, sid, row, chat_id, prompt)
         return
     if action == "rmimg":
         _, sid_text, index_text = cb["data"].split(":")

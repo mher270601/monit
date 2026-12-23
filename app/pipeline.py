@@ -8,7 +8,7 @@ from .db import connect, now
 from .images import make_card
 from .ingest.rss import fetch_rss
 from .ingest.telegram import fetch_telegram
-from .llm import LLM
+from .llm import DailyQuotaExceeded, LLM
 from .search import corroborate
 
 log = logging.getLogger(__name__)
@@ -66,16 +66,23 @@ def classify_new(cfg: Config, llm: LLM):
     for it in items:
         try:
             r = llm.json(CLASSIFY_PROMPT.format(title=it["title"], text=(it["text"] or "")[:1500]))
+        except DailyQuotaExceeded as e:
+            log.info("%s; classification will resume after the daily reset", e)
+            break
         except Exception as e:
             log.warning("classify failed for item %s: %s", it["id"], e)
             continue
         cat = r.get("category")
-        with connect() as con:
-            if not r.get("relevant") or cfg.category_by_id(cat or 0) is None:
-                con.execute("UPDATE items SET status='skipped' WHERE id=?", (it["id"],))
-                continue
-            story_id = _find_or_create_story(con, cfg, it, cat, llm)
-            con.execute("UPDATE items SET status='clustered', story_id=? WHERE id=?", (story_id, it["id"]))
+        try:
+            with connect() as con:
+                if not r.get("relevant") or cfg.category_by_id(cat or 0) is None:
+                    con.execute("UPDATE items SET status='skipped' WHERE id=?", (it["id"],))
+                    continue
+                story_id = _find_or_create_story(con, cfg, it, cat, llm)
+                con.execute("UPDATE items SET status='clustered', story_id=? WHERE id=?", (story_id, it["id"]))
+        except DailyQuotaExceeded as e:
+            log.info("%s; classification will resume after the daily reset", e)
+            break
 
 
 MERGE_PROMPT = """Is the new news item about the SAME specific event/story as one of the existing stories?
@@ -97,10 +104,14 @@ def _find_or_create_story(con, cfg: Config, it, cat: int, llm: LLM | None = None
         cands = [s for s in rows if mine & tokens(s["title"])][:10]
         if cands:
             try:
+                # Release the read transaction before LLM.json writes its request counter.
+                con.commit()
                 r = llm.json(MERGE_PROMPT.format(
                     title=it["title"], existing="\n".join(f"{s['id']}: {s['title']}" for s in cands)))
                 if r.get("same_as") in {s["id"] for s in cands}:
                     return r["same_as"]
+            except DailyQuotaExceeded:
+                raise
             except Exception as e:
                 log.warning("merge check failed: %s", e)
     cur = con.execute("INSERT INTO stories(category,title,created) VALUES(?,?,?)", (cat, it["title"], now()))
@@ -137,6 +148,9 @@ def verify_stories(cfg: Config, llm: LLM):
         corr_txt = "\n".join(f"- {c['title']} / {c['domain']}" for c in corr[:10]) or "(none)"
         try:
             r = _write(llm, cat, src_txt, corr_txt)
+        except DailyQuotaExceeded as e:
+            log.info("%s; verification will resume after the daily reset", e)
+            break
         except Exception as e:
             log.warning("write failed for story %s: %s", s["id"], e)
             continue

@@ -35,7 +35,7 @@ def schedule_forever(cfg):
 def run():
     cfg = load_config()
     init_db()
-    llm = LLM(cfg.llm_model)
+    llm = LLM(cfg.llm_model, cfg.max_llm_requests_per_day)
     threading.Thread(target=bot.poll_forever, args=(cfg,), daemon=True).start()
     threading.Thread(target=serve_images, daemon=True).start()
     threading.Thread(target=schedule_forever, args=(cfg,), daemon=True).start()
@@ -68,7 +68,7 @@ def main():
     elif cmd == "once":
         cfg = load_config()
         init_db()
-        pipeline.cycle(cfg, LLM(cfg.llm_model))
+        pipeline.cycle(cfg, LLM(cfg.llm_model, cfg.max_llm_requests_per_day))
     else:
         run()
 
