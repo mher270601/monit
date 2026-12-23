@@ -1,8 +1,9 @@
 import json
+import sqlite3
 import time
 from io import BytesIO
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageDraw
 from app import main as app_main
 from app import pipeline
 from app import bot
@@ -10,10 +11,12 @@ from app import scheduling
 from app.cluster import similarity
 from app.config import load_config
 from app.db import connect, init_db
-from app.images import image_paths
+from app.images import _fit_text_layout, compose_editorial_card, image_paths, market_asset
 from app.llm import DailyQuotaExceeded, LLM
 from app.post import build_text
 from app.publishers import platforms
+from app.visual_sources import search_commons
+from app.visuals import create_story_graphic, select_visual
 
 
 def test_similarity():
@@ -89,6 +92,232 @@ def test_llm_request_budget_counts_fallback_http_attempts(monkeypatch, tmp_path)
     assert used == 2
 
 
+def test_gemini_image_generation_uses_shared_daily_budget(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path)
+    init_db()
+    requests = []
+
+    class ImageResponse:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"steps": [{
+                "type": "model_output",
+                "content": [{"type": "image", "data": "aGVsbG8="}],
+            }]}
+
+    def fake_post(url, **kwargs):
+        requests.append((url, kwargs))
+        return ImageResponse()
+
+    monkeypatch.setattr("app.llm.httpx.post", fake_post)
+    monkeypatch.setattr("app.llm.env", lambda name: "test-key")
+    image = LLM("analysis-model", max_requests_per_day=1).generate_image(
+        "abstract illustration", "gemini-image-model"
+    )
+
+    assert image == b"hello"
+    assert len(requests) == 1
+    url, request = requests[0]
+    assert url.endswith("/v1beta/interactions")
+    assert request["json"]["model"] == "gemini-image-model"
+    assert request["json"]["response_format"]["aspect_ratio"] == "1:1"
+    assert request["headers"]["x-goog-api-key"] == "test-key"
+    assert request["headers"]["Api-Revision"]
+    with connect() as con:
+        used = con.execute("SELECT SUM(attempts) AS attempts FROM llm_request_usage").fetchone()["attempts"]
+    assert used == 1
+
+
+def test_commons_search_rejects_unlicensed_and_uncredited_results(monkeypatch):
+    class CommonsResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            def page(title, license_name, artist):
+                metadata = {
+                    "LicenseShortName": {"value": license_name},
+                    "LicenseUrl": {"value": "https://creativecommons.org/licenses/by/4.0/"},
+                    "Artist": {"value": artist},
+                }
+                return {
+                    "title": title,
+                    "imageinfo": [{
+                        "extmetadata": metadata,
+                        "descriptionurl": f"https://commons.wikimedia.org/wiki/{title.replace(' ', '_')}",
+                        "thumburl": f"https://upload.wikimedia.org/{title}.jpg",
+                    }],
+                }
+            return {"query": {"pages": [
+                page("File:Reusable.jpg", "CC BY 4.0", "Example Author"),
+                page("File:NoCredit.jpg", "CC BY 4.0", ""),
+                page("File:Restricted.jpg", "All rights reserved", "Example Author"),
+            ]}}
+
+    monkeypatch.setattr("app.visual_sources.httpx.get", lambda *args, **kwargs: CommonsResponse())
+
+    candidates = search_commons("test story")
+
+    assert len(candidates) == 1
+    assert candidates[0]["attribution"] == "Example Author"
+    assert candidates[0]["license_name"] == "CC BY 4.0"
+
+
+def test_editorial_card_is_square_and_branded(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.images.IMAGE_DIR", tmp_path)
+
+    path = compose_editorial_card(1, 1, "A story-specific headline", subtitle="Why it matters")
+
+    with Image.open(path) as image:
+        assert image.size == (1080, 1080)
+        assert image.format == "PNG"
+
+
+def test_crypto_stories_get_distinct_asset_specific_art(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.images.IMAGE_DIR", tmp_path)
+    bitcoin_path = compose_editorial_card(1, 2, "Bitcoin ETF sees new inflows")
+    ethereum_path = compose_editorial_card(2, 2, "Ethereum developers announce an upgrade")
+
+    assert market_asset("Bitcoin ETF sees new inflows") == "bitcoin"
+    assert market_asset("Ethereum developers announce an upgrade") == "ethereum"
+    with Image.open(bitcoin_path) as bitcoin, Image.open(ethereum_path) as ethereum:
+        bitcoin_art = bitcoin.crop((400, 230, 1080, 640))
+        ethereum_art = ethereum.crop((400, 230, 1080, 640))
+        assert ImageChops.difference(bitcoin_art, ethereum_art).getbbox() is not None
+
+
+def test_editorial_headline_and_subtitle_fit_separate_safe_areas():
+    draw = ImageDraw.Draw(Image.new("RGB", (1080, 1080)))
+    layouts = [
+        _fit_text_layout(
+            draw,
+            "A deliberately very long headline that needs to be wrapped and reduced to fit safely",
+            "A subtitle with enough detail to wrap without colliding with the headline or footer.",
+        ),
+        _fit_text_layout(draw, "X" * 500, "Long unbroken subject"),
+    ]
+    for font, lines, line_height, title_top, subtitle_font, subtitle_lines, subtitle_top in layouts:
+        title_bottom = title_top + len(lines) * line_height
+        subtitle_bounds = draw.textbbox((0, 0), "Ag", font=subtitle_font)
+        subtitle_bottom = subtitle_top + (len(subtitle_lines) - 1) * 34 + subtitle_bounds[3]
+
+        assert len(lines) <= 3
+        assert len(subtitle_lines) <= 2
+        assert title_bottom <= subtitle_top
+        assert subtitle_bottom <= 965
+        assert all(draw.textbbox((0, 0), line, font=font)[2] <= 960 for line in lines)
+
+
+def test_visual_assets_schema_migrates_existing_rows(monkeypatch, tmp_path):
+    database_dir = tmp_path / "db"
+    database_dir.mkdir()
+    legacy = database_dir / "monit.db"
+    with sqlite3.connect(legacy) as con:
+        con.execute(
+            """CREATE TABLE visual_assets (
+                id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL, path TEXT NOT NULL,
+                visual_type TEXT NOT NULL, provider TEXT NOT NULL, source_title TEXT,
+                source_url TEXT, source_file_url TEXT, license_name TEXT, license_url TEXT,
+                attribution TEXT, retrieved_at INTEGER NOT NULL, style TEXT, model TEXT,
+                prompt TEXT, modifications TEXT NOT NULL, license_status TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'candidate', created_by TEXT, selected_at INTEGER
+            )"""
+        )
+    monkeypatch.setattr("app.db.DATA_DIR", database_dir)
+
+    init_db()
+
+    with connect() as con:
+        columns = {row["name"] for row in con.execute("PRAGMA table_info(visual_assets)")}
+    assert {"raw_path", "source_date"}.issubset(columns)
+
+
+def test_selecting_visual_updates_story_and_provenance(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path / "db")
+    monkeypatch.setattr("app.images.IMAGE_DIR", tmp_path / "images")
+    init_db()
+    raw_path = tmp_path / "source.png"
+    Image.new("RGB", (240, 160), (25, 55, 85)).save(raw_path)
+    with connect() as con:
+        con.execute(
+            """INSERT INTO stories
+               (id, category, title, created, status, headline, hook, image_path, sources)
+               VALUES (31, 3, 'Story title', ?, 'pending', 'Story headline', 'Story hook', 'old.png', '[]')""",
+            (time.time(),),
+        )
+        con.execute(
+            """INSERT INTO visual_assets
+               (id, story_id, path, visual_type, provider, source_title, source_url,
+                license_name, license_url, attribution, retrieved_at, modifications,
+                license_status, status, raw_path)
+               VALUES (41, 31, 'candidate.png', 'licensed_image_candidate', 'Wikimedia Commons',
+                'File:Example.jpg', 'https://commons.wikimedia.org/wiki/File:Example.jpg',
+                'CC BY 4.0', 'https://creativecommons.org/licenses/by/4.0/',
+                'Example Author', ?, 'Cropped to square', 'verified_reuse_license',
+                'candidate', ?)""",
+            (int(time.time()), str(raw_path)),
+        )
+
+    assert select_visual(31, 41, "123") is False
+    assert select_visual(31, 41, "123", "authentic_photo") is True
+
+    with connect() as con:
+        story = con.execute(
+            "SELECT image_path, visual_asset_id, visual_type, visual_credit, visual_license FROM stories WHERE id=31"
+        ).fetchone()
+        asset = con.execute(
+            "SELECT status, path, selected_at, modifications, visual_type FROM visual_assets WHERE id=41"
+        ).fetchone()
+    assert story["visual_asset_id"] == 41
+    assert story["visual_type"] == "authentic_photo"
+    assert story["visual_credit"] == "Example Author"
+    assert story["visual_license"] == "CC BY 4.0"
+    assert story["image_path"] == asset["path"]
+    assert asset["status"] == "selected"
+    assert asset["selected_at"] is not None
+    assert "approved by an editor" in asset["modifications"]
+    assert asset["status"] == "selected"
+    assert asset["visual_type"] == "authentic_photo"
+    with Image.open(story["image_path"]) as image:
+        assert image.size == (1080, 1080)
+
+
+def test_story_specific_graphic_can_be_previewed_and_selected(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path / "db")
+    monkeypatch.setattr("app.images.IMAGE_DIR", tmp_path / "images")
+    init_db()
+    with connect() as con:
+        con.execute(
+            """INSERT INTO stories
+               (id, category, title, created, status, headline, hook, image_path, sources)
+               VALUES (32, 2, 'Bitcoin article', ?, 'pending', 'Bitcoin rallies after ETF news',
+                'Institutional investors added exposure.', 'old.png', '[]')""",
+            (time.time(),),
+        )
+    story = {
+        "id": 32, "category": 2, "title": "Bitcoin article",
+        "headline": "Bitcoin rallies after ETF news",
+        "hook": "Institutional investors added exposure.",
+    }
+
+    candidate = create_story_graphic(story, "123")
+
+    assert candidate["visual_type"] == "editorial_illustration"
+    assert candidate["provider"] == "OSTRACE"
+    assert candidate["status"] == "candidate"
+    assert select_visual(32, candidate["id"], "123", "editorial_illustration")
+    with connect() as con:
+        selected = con.execute(
+            "SELECT visual_type, visual_credit FROM stories WHERE id=32"
+        ).fetchone()
+    assert selected["visual_type"] == "editorial_illustration"
+    assert selected["visual_credit"] == "OSTRACE"
+
+
 def test_send_approval_sends_to_every_admin(monkeypatch, tmp_path):
     sent_to = []
     sent_keyboards = []
@@ -119,6 +348,7 @@ def test_send_approval_sends_to_every_admin(monkeypatch, tmp_path):
     assert sent_to == ["123", "456"]
     assert sent_keyboards[0]["inline_keyboard"][0][0]["callback_data"] == "edit:7"
     assert sent_keyboards[0]["inline_keyboard"][0][1]["callback_data"] == "images:7"
+    assert sent_keyboards[0]["inline_keyboard"][0][2]["callback_data"] == "visuals:7"
     assert sent_keyboards[0]["inline_keyboard"][1][0]["callback_data"] == "ok:7"
     assert sent_keyboards[0]["inline_keyboard"][1][1]["callback_data"] == "schedule:7"
     with connect() as con:
@@ -126,6 +356,24 @@ def test_send_approval_sends_to_every_admin(monkeypatch, tmp_path):
             "SELECT chat_id, message_id FROM approval_messages WHERE story_id=7 ORDER BY chat_id"
         ).fetchall()
     assert [(row["chat_id"], row["message_id"]) for row in messages] == [("123", 1), ("456", 2)]
+
+
+def test_licensed_image_candidates_require_editorial_type_choice():
+    keyboard = bot._visual_candidate_actions({
+        "id": 41,
+        "story_id": 31,
+        "visual_type": "licensed_image_candidate",
+        "provider": "Wikimedia Commons",
+    }, 8)
+    callbacks = [
+        button["callback_data"]
+        for row in keyboard["inline_keyboard"]
+        for button in row
+    ]
+
+    assert "visuse:31:41:authentic_photo" in callbacks
+    assert "visuse:31:41:archival_image" in callbacks
+    assert "vismore:31:8" in callbacks
 
 
 def test_approval_action_deletes_previews_from_all_admin_chats(monkeypatch, tmp_path):
@@ -315,8 +563,19 @@ def test_admin_can_replace_pending_image_and_get_updated_preview(monkeypatch, tm
     with connect() as con:
         con.execute(
             """INSERT INTO stories
-               (id, category, status, headline, hook, sources, image_path, approval_msg_id)
-               VALUES (14, 1, 'pending', 'Headline', 'Hook', '[]', 'old.png', 92)"""
+               (id, category, status, headline, hook, sources, image_path, approval_msg_id,
+                visual_asset_id, visual_type, visual_credit, visual_source_url, visual_license, visual_license_url)
+               VALUES (14, 1, 'pending', 'Headline', 'Hook', '[]', 'old.png', 92,
+                51, 'authentic_photo', 'Photographer', 'https://commons.wikimedia.org/wiki/File:Old.jpg',
+                'CC BY 4.0', 'https://creativecommons.org/licenses/by/4.0/')"""
+        )
+        con.execute(
+            """INSERT INTO visual_assets
+               (id, story_id, path, visual_type, provider, retrieved_at, modifications,
+                license_status, status)
+               VALUES (51, 14, 'old.png', 'authentic_photo', 'Wikimedia Commons', ?, 'cropped',
+                'verified_reuse_license', 'selected')""",
+            (int(time.time()),),
         )
         con.execute(
             "INSERT INTO approval_messages (story_id, chat_id, message_id) VALUES (14, '123', 92)"
@@ -344,12 +603,19 @@ def test_admin_can_replace_pending_image_and_get_updated_preview(monkeypatch, tm
     })
 
     with connect() as con:
-        story = con.execute("SELECT status, image_path, approval_msg_id FROM stories WHERE id=14").fetchone()
+        story = con.execute(
+            "SELECT status, image_path, approval_msg_id, visual_type, visual_credit, visual_asset_id FROM stories WHERE id=14"
+        ).fetchone()
         request = con.execute("SELECT 1 FROM image_edit_requests WHERE user_id='123'").fetchone()
         messages = con.execute("SELECT COUNT(*) c FROM approval_messages WHERE story_id=14").fetchone()
+        visual_status = con.execute("SELECT status FROM visual_assets WHERE id=51").fetchone()["status"]
     assert story["status"] == "pending"
     assert story["image_path"] == "new-image.png"
     assert story["approval_msg_id"] == 102
+    assert story["visual_type"] == "admin_upload"
+    assert story["visual_credit"] is None
+    assert story["visual_asset_id"] is None
+    assert visual_status == "superseded"
     assert request is None
     assert messages["c"] == 0
     assert previews == ["new-image.png"]
@@ -899,6 +1165,46 @@ def test_build_text_disclaimer_and_x_limit(monkeypatch, tmp_path):
         "facebook",
     )
     assert edited.startswith("Editor headline\n\nEditor body\n\nNot financial advice.")
+
+
+def test_visual_attribution_is_included_in_captions():
+    story = {
+        "headline": "Verified report",
+        "hook": "A concise summary.",
+        "sources": json.dumps([{"name": "News source", "url": "https://news.example/story"}]),
+        "visual_type": "authentic_photo",
+        "visual_credit": "Photographer Name",
+        "visual_source_url": "https://commons.wikimedia.org/wiki/File:Example.jpg",
+        "visual_license": "CC BY 4.0",
+        "visual_license_url": "https://creativecommons.org/licenses/by/4.0/",
+    }
+
+    telegram = build_text(story, load_config().category_by_id(1))
+    x_caption = build_text(story, load_config().category_by_id(1), "x")
+
+    assert "AUTHENTIC PHOTO" in telegram
+    assert "Photographer Name" in telegram
+    assert "CC BY 4.0" in telegram
+    assert "commons.wikimedia.org/wiki/File:Example.jpg" in telegram
+    assert "Cropped and branded by OSTRACE" in telegram
+    assert "creativecommons.org/licenses/by/4.0/" in telegram
+    assert "AUTHENTIC PHOTO" in x_caption
+    assert "creativecommons.org/licenses/by/4.0/" in x_caption
+    assert len(x_caption) <= 280
+    instagram = build_text(
+        {**story, "headline": "Long headline " * 300},
+        load_config().category_by_id(1),
+        "instagram",
+    )
+    assert len(instagram) <= 2200
+    assert "Photographer Name" in instagram
+    assert "creativecommons.org/licenses/by/4.0/" in instagram
+
+    story["visual_type"] = "editorial_illustration"
+    story["visual_credit"] = "AI-generated with gemini-image-model"
+    assert "AI-generated editorial illustration, not documentary evidence" in build_text(
+        story, load_config().category_by_id(1)
+    )
 
 
 class FakeLLM:

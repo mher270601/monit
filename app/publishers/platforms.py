@@ -104,7 +104,7 @@ def instagram(story, cat) -> str:
         with Image.open(png) as image:
             image.convert("RGB").save(jpg, quality=92)
         image_urls.append(_public_image_url(jpg, tok))
-    caption = build_text(story, cat, "instagram")[:2200]
+    caption = build_text(story, cat, "instagram")
     if len(image_urls) == 1:
         c = httpx.post(f"{GRAPH}/{env('IG_USER_ID')}/media", timeout=60,
                        data={"image_url": image_urls[0], "caption": caption, "access_token": tok})

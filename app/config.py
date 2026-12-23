@@ -32,6 +32,7 @@ class Config:
     max_llm_requests_per_day: int = 400
     story_ttl_hours: int = 24
     llm_model: str = "gemini-3.5-flash-lite"
+    visual_generation_model: str = "gemini-nano-banana-3"
     categories: dict = field(default_factory=dict)
     publish_to: list = field(default_factory=lambda: ["telegram"])
     rss: list = field(default_factory=list)

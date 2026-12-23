@@ -15,8 +15,17 @@ from . import publishers
 from .config import Config, env
 from .db import connect
 from .images import MAX_IMAGES, image_paths, save_uploaded_image
+from .llm import DailyQuotaExceeded
 from .post import preview_text
 from .scheduling import ScheduleError, parse_local_datetime, reserve_schedule, slot_conflicts, slot_datetime
+from .visuals import (
+    candidate_caption,
+    clear_active_visual,
+    create_story_graphic,
+    find_commons_visuals,
+    generate_illustration,
+    select_visual,
+)
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +50,7 @@ def send_approval(story, cat) -> int:
     keyboard = {"inline_keyboard": [[
         {"text": "✏️ Edit text", "callback_data": f"edit:{story['id']}"},
         {"text": "🖼 Edit images", "callback_data": f"images:{story['id']}"},
+        {"text": "🎨 Visuals", "callback_data": f"visuals:{story['id']}"},
     ], [
         {"text": "✅ Approve & publish now", "callback_data": f"ok:{story['id']}"},
         {"text": "🗓 Schedule", "callback_data": f"schedule:{story['id']}"},
@@ -269,6 +279,50 @@ def _image_selection_keyboard(story_id: int, paths: list[str], action: str, sele
     return {"inline_keyboard": rows}
 
 
+def _visual_menu(story_id: int) -> dict:
+    return {"inline_keyboard": [
+        [{"text": "Find licensed photos (Wikimedia Commons)", "callback_data": f"vissearch:{story_id}:0"}],
+        [{"text": "Create story-specific graphic", "callback_data": f"vislocal:{story_id}"}],
+        [
+            {"text": "Generate editorial collage", "callback_data": f"visgen:{story_id}:editorial"},
+            {"text": "Generate schematic", "callback_data": f"visgen:{story_id}:schematic"},
+        ],
+        [{"text": "Generate abstract illustration", "callback_data": f"visgen:{story_id}:abstract"}],
+    ]}
+
+
+def _visual_candidate_actions(asset: dict, more_offset: int | None = None) -> dict:
+    story_id = asset["story_id"]
+    asset_id = asset["id"]
+    if asset["visual_type"] == "licensed_image_candidate":
+        rows = [
+            [{"text": "Use as authentic photo", "callback_data": f"visuse:{story_id}:{asset_id}:authentic_photo"}],
+            [{"text": "Use as archival image", "callback_data": f"visuse:{story_id}:{asset_id}:archival_image"}],
+        ]
+    else:
+        rows = [[{
+            "text": "Use illustration",
+            "callback_data": f"visuse:{story_id}:{asset_id}:editorial_illustration",
+        }]]
+    if more_offset is not None:
+        rows.append([{
+            "text": "More Commons results",
+            "callback_data": f"vismore:{story_id}:{more_offset}",
+        }])
+    return {"inline_keyboard": rows}
+
+
+def _send_visual_candidates(assets: list[dict], chat_id: int, more_offset: int | None = None):
+    for asset in assets:
+        with open(asset["path"], "rb") as image_file:
+            _api("sendPhoto", data={"chat_id": chat_id}, files={"photo": image_file})
+        _api("sendMessage", data={
+            "chat_id": chat_id,
+            "text": candidate_caption(asset),
+            "reply_markup": json.dumps(_visual_candidate_actions(asset, more_offset)),
+        })
+
+
 def _handle_message(cfg: Config, message: dict):
     user_id = str(message.get("from", {}).get("id", ""))
     if user_id not in admin_chat_ids():
@@ -351,6 +405,8 @@ def _handle_message(cfg: Config, message: dict):
                     _safe("sendMessage", data={"chat_id": chat_id, "text": f"A post can have at most {MAX_IMAGES} images."})
                     return
                 if image_add_request["replace"] or target_indices:
+                    if image_add_request["replace"] or (target_indices and 0 in target_indices):
+                        clear_active_visual(con, image_add_request["story_id"])
                     con.execute(
                         "UPDATE stories SET image_path=?, image_paths=? WHERE id=? AND status='pending'",
                         (combined[0], json.dumps(combined[1:]), image_add_request["story_id"]),
@@ -437,6 +493,7 @@ def _handle_message(cfg: Config, message: dict):
             _safe("sendMessage", data={"chat_id": chat_id, "text": "Could not download that image from Telegram. Please try again."})
             return
         with connect() as con:
+            clear_active_visual(con, image_request["story_id"])
             cur = con.execute(
                 "UPDATE stories SET image_path=?, image_paths='[]' WHERE id=? AND status='pending'",
                 (image_path, image_request["story_id"]),
@@ -551,6 +608,127 @@ def _handle_callback(cfg: Config, cb: dict):
             "text": "Edit images (numbers follow the album order):",
             "reply_markup": json.dumps({"inline_keyboard": keyboard}),
         })
+        return
+    if action == "visuals":
+        sid = int(cb["data"].split(":")[1])
+        with connect() as con:
+            row = con.execute(
+                "SELECT status FROM stories WHERE id=?", (sid,)
+            ).fetchone()
+        if not row or row["status"] != "pending":
+            _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Already handled"})
+            return
+        _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Choose a visual"})
+        _safe("sendMessage", data={
+            "chat_id": chat_id,
+            "text": (
+                "Choose a visual source. Candidates are previews only; the active image changes only "
+                "after you select one. Check photo relevance before using it. Gemini illustrations "
+                "are conceptual, not documentary evidence."
+            ),
+            "reply_markup": json.dumps(_visual_menu(sid)),
+        })
+        return
+    if action in {"vissearch", "vismore", "visgen", "vislocal"}:
+        parts = cb["data"].split(":")
+        sid_text = parts[1]
+        choice = parts[2] if len(parts) > 2 else ""
+        sid = int(sid_text)
+        with connect() as con:
+            story = con.execute(
+                "SELECT * FROM stories WHERE id=? AND status='pending'", (sid,)
+            ).fetchone()
+        if not story:
+            _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Already handled"})
+            return
+        _safe("answerCallbackQuery", data={
+            "callback_query_id": cb["id"],
+            "text": (
+                "Searching Commons..." if action in {"vissearch", "vismore"}
+                else "Creating story graphic..." if action == "vislocal"
+                else "Generating preview..."
+            ),
+        })
+        try:
+            if action == "vislocal":
+                assets = [create_story_graphic(story, user_id)]
+                more_offset = None
+            elif action == "visgen":
+                assets = [generate_illustration(cfg, story, choice, user_id)]
+                more_offset = None
+            else:
+                offset = 0 if action == "vissearch" else int(choice)
+                assets = find_commons_visuals(story, offset, user_id)
+                if not assets:
+                    _safe("sendMessage", data={
+                        "chat_id": chat_id,
+                        "text": "No Commons images with clear reusable licensing were found. The active image is unchanged.",
+                    })
+                    return
+                more_offset = offset + 8
+        except DailyQuotaExceeded as e:
+            log.info("Visual generation stopped by the Gemini daily budget: %s", e)
+            _safe("sendMessage", data={
+                "chat_id": chat_id,
+                "text": "The Gemini daily request budget is exhausted. The active image is unchanged.",
+            })
+        except httpx.HTTPStatusError as e:
+            log.exception("Visual provider returned HTTP %s for story %s", e.response.status_code, sid)
+            if e.response.status_code == 429:
+                message_text = "The visual provider is rate-limiting requests. Try again later; the active image is unchanged."
+            elif e.response.status_code in {401, 403}:
+                message_text = "The visual provider denied access. Check the API key and Gemini paid-tier/model access; the active image is unchanged."
+            else:
+                message_text = f"The visual provider returned HTTP {e.response.status_code}. The active image is unchanged."
+            _safe("sendMessage", data={"chat_id": chat_id, "text": message_text})
+        except (httpx.HTTPError, RuntimeError, ValueError) as e:
+            log.exception("Visual candidate request failed for story %s", sid)
+            _safe("sendMessage", data={
+                "chat_id": chat_id,
+                "text": f"Could not prepare visual candidates ({str(e)[:160]}). The active image is unchanged.",
+            })
+            return
+        try:
+            _send_visual_candidates(assets, chat_id, more_offset)
+        except (httpx.HTTPError, OSError) as e:
+            log.exception("Could not deliver visual candidates to Telegram for story %s", sid)
+            _safe("sendMessage", data={
+                "chat_id": chat_id,
+                "text": f"Could not send the visual preview to Telegram ({type(e).__name__}). The active image is unchanged.",
+            })
+        return
+    if action == "visuse":
+        _, sid_text, asset_text, visual_type = cb["data"].split(":")
+        sid, asset_id = int(sid_text), int(asset_text)
+        try:
+            selected = select_visual(sid, asset_id, user_id, visual_type)
+        except (OSError, ValueError) as e:
+            log.exception("Could not activate visual asset %s for story %s", asset_id, sid)
+            _safe("answerCallbackQuery", data={
+                "callback_query_id": cb["id"], "text": "Visual could not be activated",
+            })
+            _safe("sendMessage", data={
+                "chat_id": chat_id,
+                "text": f"Could not activate this visual ({type(e).__name__}); the active image is unchanged.",
+            })
+            return
+        if not selected:
+            _safe("answerCallbackQuery", data={
+                "callback_query_id": cb["id"], "text": "Candidate expired or not eligible",
+            })
+            return
+        _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Visual selected"})
+        _safe("editMessageReplyMarkup", data={
+            "chat_id": chat_id,
+            "message_id": msg["message_id"],
+            "reply_markup": json.dumps({"inline_keyboard": []}),
+        })
+        with connect() as con:
+            story = con.execute("SELECT * FROM stories WHERE id=?", (sid,)).fetchone()
+        _refresh_approval_preview(
+            cfg, sid, story, chat_id,
+            f"Visual selected for story {sid}. Review the updated preview before approval.",
+        )
         return
     if action in ("selectreplace", "selectremove"):
         sid = int(cb["data"].split(":")[1])
@@ -671,6 +849,8 @@ def _handle_callback(cfg: Config, cb: dict):
                     return
                 removed = [path for index, path in enumerate(current) if index in selected]
                 remaining = [path for index, path in enumerate(current) if index not in selected]
+                if 0 in selected:
+                    clear_active_visual(con, sid)
                 con.execute(
                     "UPDATE stories SET image_path=?, image_paths=? WHERE id=? AND status='pending'",
                     (remaining[0], json.dumps(remaining[1:]), sid),
@@ -707,6 +887,8 @@ def _handle_callback(cfg: Config, cb: dict):
                 _safe("answerCallbackQuery", data={"callback_query_id": cb["id"], "text": "Cannot remove that image"})
                 return
             removed = current.pop(index)
+            if index == 0:
+                clear_active_visual(con, sid)
             con.execute(
                 "UPDATE stories SET image_path=?, image_paths=? WHERE id=?",
                 (current[0], json.dumps(current[1:]), sid),

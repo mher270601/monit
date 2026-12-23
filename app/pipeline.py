@@ -10,6 +10,7 @@ from .ingest.rss import fetch_rss
 from .ingest.telegram import fetch_telegram
 from .llm import DailyQuotaExceeded, LLM
 from .search import corroborate
+from .visuals import record_initial_visual
 
 log = logging.getLogger(__name__)
 SIMILAR = 0.4
@@ -170,17 +171,21 @@ def verify_stories(cfg: Config, llm: LLM):
                 urls.append({"name": name, "url": i["url"]})
         if len(urls) < 2:
             urls += [{"name": c["domain"], "url": c["url"]} for c in corr[:1] if c["url"]]
-        image = make_card(s["id"], cat.id, r["headline"])
         headline = r["headline"].strip()
+        hook = r["hook"].strip()
         try:
             level = max(0, min(3, int(r.get("intrigue_level") or 0)))
         except (TypeError, ValueError):
             level = 0
         if level:
             headline = f"{'❗️' * level} {headline}"
+        image = make_card(s["id"], cat.id, headline, subtitle=hook)
+        visual_asset_id = record_initial_visual(s["id"], image, cat.id, headline)
         _set(s["id"], status="pending", headline=headline, hook=r["hook"].strip(),
              confidence=conf, unconfirmed=int(bool(r.get("unconfirmed_wording"))),
-             image_path=image, sources=json.dumps(urls))
+             image_path=image, sources=json.dumps(urls), visual_asset_id=visual_asset_id,
+             visual_type="editorial_illustration", visual_credit="OSTRACE",
+             visual_source_url=None, visual_license=None, visual_license_url=None)
         log.info("story %s ready: %s", s["id"], r["headline"])
 
 

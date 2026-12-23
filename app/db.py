@@ -14,7 +14,9 @@ CREATE TABLE IF NOT EXISTS stories (
   id INTEGER PRIMARY KEY, category INTEGER, title TEXT, created REAL,
   status TEXT DEFAULT 'collecting',   -- collecting|pending|approved|scheduled|rejected|published|failed|expired
   confidence REAL, headline TEXT, hook TEXT, unconfirmed INTEGER DEFAULT 0,
-  image_path TEXT, sources TEXT, approval_msg_id INTEGER, note TEXT, edited_text TEXT, image_paths TEXT
+  image_path TEXT, sources TEXT, approval_msg_id INTEGER, note TEXT, edited_text TEXT, image_paths TEXT,
+  visual_asset_id INTEGER, visual_type TEXT, visual_credit TEXT, visual_source_url TEXT,
+  visual_license TEXT, visual_license_url TEXT
 );
 CREATE TABLE IF NOT EXISTS posts (
   story_id INTEGER, platform TEXT, status TEXT, result TEXT, ts REAL,
@@ -48,6 +50,15 @@ CREATE TABLE IF NOT EXISTS image_selection_requests (
   user_id TEXT PRIMARY KEY, story_id INTEGER NOT NULL, chat_id TEXT NOT NULL,
   action TEXT NOT NULL, selected_indices TEXT NOT NULL DEFAULT '[]'
 );
+CREATE TABLE IF NOT EXISTS visual_assets (
+  id INTEGER PRIMARY KEY, story_id INTEGER NOT NULL, path TEXT NOT NULL, visual_type TEXT NOT NULL,
+  provider TEXT NOT NULL, source_title TEXT, source_url TEXT, source_file_url TEXT,
+  license_name TEXT, license_url TEXT, attribution TEXT, retrieved_at INTEGER NOT NULL,
+  style TEXT, model TEXT, prompt TEXT, modifications TEXT NOT NULL,
+  license_status TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'candidate',
+  created_by TEXT, selected_at INTEGER, raw_path TEXT, source_date TEXT
+);
+CREATE INDEX IF NOT EXISTS visual_assets_story_idx ON visual_assets(story_id, id);
 CREATE TABLE IF NOT EXISTS llm_request_usage (
   quota_day TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0
 );
@@ -75,6 +86,16 @@ def init_db():
             con.execute("ALTER TABLE stories ADD COLUMN edited_text TEXT")
         if "image_paths" not in story_columns:
             con.execute("ALTER TABLE stories ADD COLUMN image_paths TEXT")
+        for column, definition in {
+            "visual_asset_id": "INTEGER",
+            "visual_type": "TEXT",
+            "visual_credit": "TEXT",
+            "visual_source_url": "TEXT",
+            "visual_license": "TEXT",
+            "visual_license_url": "TEXT",
+        }.items():
+            if column not in story_columns:
+                con.execute(f"ALTER TABLE stories ADD COLUMN {column} {definition}")
         add_columns = {row["name"] for row in con.execute("PRAGMA table_info(image_add_requests)")}
         if "replace" not in add_columns:
             con.execute("ALTER TABLE image_add_requests ADD COLUMN replace INTEGER NOT NULL DEFAULT 0")
@@ -83,6 +104,11 @@ def init_db():
         approval_columns = {row["name"] for row in con.execute("PRAGMA table_info(approval_messages)")}
         if "message_ids" not in approval_columns:
             con.execute("ALTER TABLE approval_messages ADD COLUMN message_ids TEXT NOT NULL DEFAULT '[]'")
+        visual_columns = {row["name"] for row in con.execute("PRAGMA table_info(visual_assets)")}
+        if "raw_path" not in visual_columns:
+            con.execute("ALTER TABLE visual_assets ADD COLUMN raw_path TEXT")
+        if "source_date" not in visual_columns:
+            con.execute("ALTER TABLE visual_assets ADD COLUMN source_date TEXT")
 
 
 def now() -> float:
