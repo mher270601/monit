@@ -3,6 +3,7 @@ import time
 from io import BytesIO
 
 from PIL import Image
+from app import main as app_main
 from app import pipeline
 from app import bot
 from app import scheduling
@@ -23,6 +24,19 @@ def test_similarity():
 def test_category3_always_manual():
     cfg = load_config()
     assert cfg.category_by_id(3).manual_approval is True
+
+
+def test_main_exits_cleanly_on_keyboard_interrupt(monkeypatch, caplog):
+    def interrupt():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(app_main.sys, "argv", ["app.main"])
+    monkeypatch.setattr(app_main, "run", interrupt)
+
+    with caplog.at_level("INFO", logger="monit"):
+        app_main.main()
+
+    assert "Interrupted; shutting down." in caplog.text
 
 
 def test_admin_chat_ids_support_multiple_and_legacy(monkeypatch):

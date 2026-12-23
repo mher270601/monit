@@ -52,25 +52,28 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)  # request URLs can contain tokens
     logging.getLogger("httpcore").setLevel(logging.WARNING)
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
-    if cmd == "tg-login":
-        from .ingest.telegram import login
+    try:
+        cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+        if cmd == "tg-login":
+            from .ingest.telegram import login
 
-        login()
-    elif cmd == "x-login":
-        from .x_oauth import login
+            login()
+        elif cmd == "x-login":
+            from .x_oauth import login
 
-        login()
-    elif cmd == "meta-setup":
-        from .meta_setup import run as meta_setup
+            login()
+        elif cmd == "meta-setup":
+            from .meta_setup import run as meta_setup
 
-        meta_setup(sys.argv[2] if len(sys.argv) > 2 else None)
-    elif cmd == "once":
-        cfg = load_config()
-        init_db()
-        pipeline.cycle(cfg, LLM(cfg.llm_model, cfg.max_llm_requests_per_day))
-    else:
-        run()
+            meta_setup(sys.argv[2] if len(sys.argv) > 2 else None)
+        elif cmd == "once":
+            cfg = load_config()
+            init_db()
+            pipeline.cycle(cfg, LLM(cfg.llm_model, cfg.max_llm_requests_per_day))
+        else:
+            run()
+    except KeyboardInterrupt:
+        log.info("Interrupted; shutting down.")
 
 
 if __name__ == "__main__":
