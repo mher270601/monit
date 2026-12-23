@@ -672,8 +672,9 @@ def _handle_callback(cfg: Config, cb: dict):
                 "chat_id": chat_id,
                 "text": "The Gemini daily request budget is exhausted. The active image is unchanged.",
             })
+            return
         except httpx.HTTPStatusError as e:
-            log.exception("Visual provider returned HTTP %s for story %s", e.response.status_code, sid)
+            log.warning("Visual provider returned HTTP %s for story %s", e.response.status_code, sid)
             if e.response.status_code == 429:
                 message_text = "The visual provider is rate-limiting requests. Try again later; the active image is unchanged."
             elif e.response.status_code in {401, 403}:
@@ -681,6 +682,7 @@ def _handle_callback(cfg: Config, cb: dict):
             else:
                 message_text = f"The visual provider returned HTTP {e.response.status_code}. The active image is unchanged."
             _safe("sendMessage", data={"chat_id": chat_id, "text": message_text})
+            return
         except (httpx.HTTPError, RuntimeError, ValueError) as e:
             log.exception("Visual candidate request failed for story %s", sid)
             _safe("sendMessage", data={

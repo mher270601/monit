@@ -11,7 +11,15 @@ from app import scheduling
 from app.cluster import similarity
 from app.config import load_config
 from app.db import connect, init_db
-from app.images import _fit_text_layout, compose_editorial_card, image_paths, market_asset
+from app.images import (
+    _draw_abstract_background,
+    _fit_text_layout,
+    compose_editorial_card,
+    image_paths,
+    _printable_text,
+    market_asset,
+    story_topic,
+)
 from app.llm import DailyQuotaExceeded, LLM
 from app.post import build_text
 from app.publishers import platforms
@@ -190,6 +198,37 @@ def test_crypto_stories_get_distinct_asset_specific_art(monkeypatch, tmp_path):
         assert ImageChops.difference(bitcoin_art, ethereum_art).getbbox() is not None
 
 
+def test_background_art_stops_before_headline_area():
+    image = Image.new("RGB", (1080, 1080))
+    _draw_abstract_background(image, 1, (79, 156, 207), "Ransomware breach")
+
+    for y in (635, 644):
+        row = [image.getpixel((x, y)) for x in (0, 200, 540, 900, 1079)]
+        assert len(set(row)) == 1
+
+
+def test_story_topics_select_specific_motifs():
+    assert story_topic("WhatsApp adds post-quantum encryption") == "messaging"
+    assert story_topic("Nvidia unveils new AI chip") == "ai"
+    assert story_topic("EU parliament votes on sanctions") == "government"
+    assert story_topic("Quiet day in local news") is None
+
+
+def test_card_text_drops_emoji_that_render_as_boxes():
+    assert _printable_text("🔐🛡️ WhatsApp Rolls Out Encryption") == "WhatsApp Rolls Out Encryption"
+
+
+def test_editorial_card_does_not_draw_rectangular_shapes(monkeypatch, tmp_path):
+    def reject_rectangle(*args, **kwargs):
+        raise AssertionError("Editorial cards should use the line-and-curve art direction")
+
+    monkeypatch.setattr("app.images.IMAGE_DIR", tmp_path)
+    monkeypatch.setattr(ImageDraw.ImageDraw, "rectangle", reject_rectangle)
+    monkeypatch.setattr(ImageDraw.ImageDraw, "rounded_rectangle", reject_rectangle)
+
+    compose_editorial_card(1, 1, "Ransomware breach exposed data")
+
+
 def test_editorial_headline_and_subtitle_fit_separate_safe_areas():
     draw = ImageDraw.Draw(Image.new("RGB", (1080, 1080)))
     layouts = [
@@ -316,6 +355,44 @@ def test_story_specific_graphic_can_be_previewed_and_selected(monkeypatch, tmp_p
         ).fetchone()
     assert selected["visual_type"] == "editorial_illustration"
     assert selected["visual_credit"] == "OSTRACE"
+
+
+def test_visual_generation_429_is_reported_without_sending_missing_assets(monkeypatch, tmp_path, caplog):
+    monkeypatch.setattr("app.db.DATA_DIR", tmp_path)
+    init_db()
+    with connect() as con:
+        con.execute(
+            """INSERT INTO stories
+               (id, category, title, created, status, headline, hook, sources)
+               VALUES (33, 2, 'Crypto story', ?, 'pending', 'Bitcoin update', 'Short hook', '[]')""",
+            (time.time(),),
+        )
+    request = bot.httpx.Request("POST", "https://generativelanguage.googleapis.com/v1beta/interactions")
+    response = bot.httpx.Response(429, request=request)
+    rate_limit = bot.httpx.HTTPStatusError("rate limited", request=request, response=response)
+
+    def raise_rate_limit(*args, **kwargs):
+        raise rate_limit
+
+    def unexpected_send(*args, **kwargs):
+        raise AssertionError("No candidates should be sent")
+
+    sent = []
+    monkeypatch.setattr(bot, "admin_chat_ids", lambda: ["123"])
+    monkeypatch.setattr(bot, "generate_illustration", raise_rate_limit)
+    monkeypatch.setattr(bot, "_safe", lambda method, **kwargs: sent.append((method, kwargs)))
+    monkeypatch.setattr(bot, "_send_visual_candidates", unexpected_send)
+
+    bot._handle_callback(load_config(), {
+        "id": "visual-rate-limit",
+        "from": {"id": 123},
+        "data": "visgen:33:abstract",
+        "message": {"chat": {"id": 123}, "message_id": 1},
+    })
+
+    messages = [kwargs["data"]["text"] for method, kwargs in sent if method == "sendMessage"]
+    assert any("rate-limiting" in message and "unchanged" in message for message in messages)
+    assert "callback failed" not in caplog.text
 
 
 def test_send_approval_sends_to_every_admin(monkeypatch, tmp_path):
