@@ -1,10 +1,19 @@
 import html
 import json
+import re
 
 import httpx
 
 from .config import Category
 from .ingest.rss import domain_of
+from .links import display_sources
+
+
+FINANCIAL_PATTERN = re.compile(
+    r"\b(stocks?|shares|equit(?:y|ies)|markets?|invest\w*|bitcoin|crypto\w*|ethereum|etfs?|futures|"
+    r"nasdaq|dow jones|s&p|yields?|bonds?|inflation|interest rates?|earnings|ipo|trading|currency|forex)\b",
+    re.IGNORECASE,
+)
 
 
 def _sources(story) -> list[dict]:
@@ -13,7 +22,13 @@ def _sources(story) -> list[dict]:
         if isinstance(s, str):  # stories saved before sources had names
             s = {"name": domain_of(s), "url": s}
         out.append(s)
-    return out
+    return display_sources(out)
+
+
+def _disclaimer(story, cat: Category, body: list[str]) -> str:
+    if cat.disclaimer:
+        return cat.disclaimer
+    return "Not financial advice." if FINANCIAL_PATTERN.search(" ".join(body)) else ""
 
 
 def _shorten(url: str) -> str:
@@ -31,8 +46,8 @@ def _visual_disclosure(story) -> str:
         return ""
     visual_type = story["visual_type"]
     if visual_type == "editorial_illustration":
-        origin = "AI-generated" if (story["visual_credit"] or "").startswith("AI-generated") else "OSTRACE"
-        return f"Visual: {origin} editorial illustration, not documentary evidence."
+        ai_generated = (story["visual_credit"] or "").startswith("AI-generated")
+        return f"{'AI illustration' if ai_generated else 'Illustration'}: OSTRACE"
     if visual_type not in {"authentic_photo", "archival_image"}:
         return ""
     label = "ARCHIVAL IMAGE" if visual_type == "archival_image" else "AUTHENTIC PHOTO"
@@ -53,13 +68,12 @@ def build_text(story, cat: Category, platform: str = "telegram") -> str:
     """telegram -> HTML (parse_mode=HTML); other platforms -> plain text."""
     sources = _sources(story)
     edited_text = story["edited_text"] if "edited_text" in story.keys() else None
-    parts = [edited_text] if edited_text else [story["headline"], story["hook"]]
-    if cat.disclaimer:
-        parts.append(cat.disclaimer)
+    parts = [p.strip() for p in ([edited_text] if edited_text else [story["headline"], story["hook"]]) if p and p.strip()]
+    disclaimer = _disclaimer(story, cat, parts)
     visual = _visual_disclosure(story)
     if platform == "x":
-        # Preserve image license/source attribution and a source link within X's limit.
-        tail = "\n".join(([sources[0]["url"]] if sources else []) + ([visual] if visual else []))
+        # Preserve the source link, image attribution and disclaimer within X's limit.
+        tail = "\n".join(([sources[0]["url"]] if sources else []) + [v for v in (visual, disclaimer) if v])
         separator = "\n\n" if tail else ""
         budget = 280 - len(tail) - len(separator)
         if budget < 0:
@@ -70,40 +84,38 @@ def build_text(story, cat: Category, platform: str = "telegram") -> str:
         return f"{head}{separator}{tail}".strip()
     if platform == "telegram":
         head = "\n\n".join(html.escape(p) for p in parts)
-        links = " · ".join(f'<a href="{html.escape(s["url"], quote=True)}">{html.escape(s["name"])}</a>' for s in sources[:3])
-        image_info = ""
+        links = " · ".join(f'<a href="{html.escape(s["url"], quote=True)}">{html.escape(s["name"])}</a>' for s in sources)
+        lines = [f"🔗 {links}"] if links else []
         if visual:
             if story["visual_source_url"] and story["visual_license_url"]:
                 credit = html.escape(visual.split(". Source:", 1)[0])
-                image_info = (
-                    f"\n\n{credit}. "
+                lines.append(
+                    f"{credit}. "
                     f'<a href="{html.escape(story["visual_source_url"], quote=True)}">Image source</a> · '
                     f'<a href="{html.escape(story["visual_license_url"], quote=True)}">License</a>. '
                     "Cropped and branded by OSTRACE."
                 )
             else:
-                image_info = f"\n\n{html.escape(visual)}"
-        source_info = f"\n\n🔗 {links}" if links else ""
-        return f"{head}{image_info}{source_info}"
+                lines.append(html.escape(visual))
+        if disclaimer:
+            lines.append(html.escape(disclaimer))
+        return "\n\n".join(filter(None, [head, "\n".join(lines)]))
     head = "\n\n".join(parts)
     if platform == "facebook":
-        if visual:
-            head += f"\n\n{visual}"
         # Facebook can't hide a URL behind text, so show the exact article link, shortened.
-        lines = [f"{s['name']}: {_shorten(s['url'])}" for s in sources[:2]]
-        return f"{head}\n\n🔗 " + "\n".join(lines) if lines else head
-    labels = [s["name"] for s in sources[:3]]
-    tail_parts = ([visual] if visual else []) + ([f"🔗 {' · '.join(labels)}"] if labels else [])
-    tail = "\n\n".join(tail_parts)
+        lines = [f"🔗 {s['name']}: {_shorten(s['url'])}" for s in sources]
+    else:
+        labels = [s["name"] for s in sources]
+        lines = [f"🔗 {' · '.join(labels)}"] if labels else []
+    lines += [v for v in (visual, disclaimer) if v]
+    tail = "\n".join(lines)
     if platform == "instagram":
         budget = 2200 - len(tail) - (2 if tail else 0)
         if budget < 0:
             raise ValueError("Required visual attribution is too long for Instagram.")
         if len(head) > budget:
             head = head[:max(0, budget - 1)].rstrip() + ("…" if budget else "")
-    elif visual:
-        head += f"\n\n{visual}"
-    return f"{head}\n\n{tail}" if tail else head
+    return "\n\n".join(filter(None, [head, tail]))
 
 
 def preview_text(story, cat: Category) -> str:

@@ -1,6 +1,6 @@
 import json
 import logging
-
+import re
 from . import bot, publishers
 from .cluster import similarity, tokens
 from .config import Config
@@ -40,11 +40,15 @@ Tasks:
 2. Write a headline: UNDER 12 WORDS, leading with the most surprising or impactful fact, with concrete
    numbers and names. No clickbait, no exaggeration, no false urgency. If the story is not firmly
    confirmed use wording like "reportedly". Plain text only, no emojis, no trailing period.
-3. Write "hook": exactly one sentence explaining why readers should care.
+3. Write "hook": ONE short sentence that adds a NEW fact, consequence or context found in the sources above
+   and is NOT already in the headline. Never restate the headline. Do not invent dates, numbers,
+   figures or conclusions. If the sources hold nothing new to add, return an empty string "".
 4. "safe": false if writing the story would require exploit code or step-by-step attack details
    (the post itself must only describe impact, affected products and mitigations, never how to attack).
-5. "intrigue_level": 0, 1, 2 or 3. 0 = ordinary story (the vast majority). 1 = notable, 2 = very high impact,
-   3 = rare, exceptional (e.g. a massive breach, a market crash, a major escalation). Never inflate importance.
+5. "intrigue_level": 0, 1, 2 or 3, shown as that many exclamation marks. 0 = ordinary news (the vast
+   majority: agreements, routine updates, analysis, incremental developments). 1 = notable, with real
+   impact on readers. 2 = very high impact. 3 = rare, exceptional (e.g. a massive breach, a market
+   crash, a major escalation). Never inflate importance.
 Use ONLY facts from the sources above. Do not invent numbers or names.
 Return JSON: {{"confirmed": bool, "unconfirmed_wording": bool, "confidence": 0..1,
 "headline": str, "hook": str, "safe": bool, "intrigue_level": int, "reason": str}}"""
@@ -119,6 +123,17 @@ def _find_or_create_story(con, cfg: Config, it, cat: int, llm: LLM | None = None
     return cur.lastrowid
 
 
+def grounded_hook(hook: str, headline: str, source_text: str) -> str:
+    """Keep a hook only if it adds information and every figure in it appears in the sources."""
+    hook = (hook or "").strip()
+    if not hook or similarity(hook, headline) >= 0.6:
+        return ""
+    for figure in re.findall(r"\d[\d,.]*", hook):
+        if figure.rstrip(".,") not in source_text:
+            return ""
+    return hook
+
+
 def _write(llm: LLM, cat, sources_txt: str, corr_txt: str) -> dict | None:
     prompt = WRITE_PROMPT.format(cat=cat.id, name=cat.name, tone=cat.tone, sources=sources_txt,
                                  corroboration=corr_txt, strict=STRICT3 if cat.id == 3 else "")
@@ -172,7 +187,8 @@ def verify_stories(cfg: Config, llm: LLM):
         if len(urls) < 2:
             urls += [{"name": c["domain"], "url": c["url"]} for c in corr[:1] if c["url"]]
         headline = r["headline"].strip()
-        hook = r["hook"].strip()
+        source_text = " ".join(f"{i['title']} {i['text'] or ''}" for i in items)
+        hook = grounded_hook(r.get("hook"), headline, source_text)
         try:
             level = max(0, min(3, int(r.get("intrigue_level") or 0)))
         except (TypeError, ValueError):
@@ -181,7 +197,7 @@ def verify_stories(cfg: Config, llm: LLM):
             headline = f"{'❗️' * level} {headline}"
         image = make_card(s["id"], cat.id, headline, subtitle=hook)
         visual_asset_id = record_initial_visual(s["id"], image, cat.id, headline)
-        _set(s["id"], status="pending", headline=headline, hook=r["hook"].strip(),
+        _set(s["id"], status="pending", headline=headline, hook=hook,
              confidence=conf, unconfirmed=int(bool(r.get("unconfirmed_wording"))),
              image_path=image, sources=json.dumps(urls), visual_asset_id=visual_asset_id,
              visual_type="editorial_illustration", visual_credit="OSTRACE",

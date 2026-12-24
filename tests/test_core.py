@@ -1234,14 +1234,58 @@ def test_build_text_disclaimer_and_x_limit(monkeypatch, tmp_path):
     cfg = load_config()
     story = {"headline": "H" * 100, "hook": "W" * 300, "sources": json.dumps(["https://a.com/x", "https://b.com/y"])}
     txt = build_text(story, cfg.category_by_id(2), "x")
-    assert len(txt) <= 280 and txt.endswith("https://a.com/x")
+    assert len(txt) <= 280 and txt.endswith("Not financial advice.") and "https://a.com/x" in txt
     assert "Not financial advice." in build_text({**story, "hook": "short"}, cfg.category_by_id(2))
     edited = build_text(
         {**story, "edited_text": "Editor headline\n\nEditor body"},
         cfg.category_by_id(2),
         "facebook",
     )
-    assert edited.startswith("Editor headline\n\nEditor body\n\nNot financial advice.")
+    assert edited.startswith("Editor headline\n\nEditor body\n\n")
+    assert edited.endswith("Not financial advice.")
+
+
+def test_post_format_links_disclosure_and_financial_note(monkeypatch):
+    monkeypatch.setattr("app.post._shorten", lambda url: url)
+    story = {
+        "headline": "Bank raises rates",
+        "hook": "",
+        "sources": json.dumps([
+            {"name": "bbc.com", "url": "https://news.google.com/rss/articles/CBMiW0FVX3lxTFB1X3l4"},
+            {"name": "bbc.co.uk", "url": "https://www.bbc.co.uk/news/a?at_medium=RSS&at_campaign=rss&id=7"},
+        ]),
+        "visual_type": "editorial_illustration",
+        "visual_credit": "OSTRACE",
+        "visual_source_url": None,
+        "visual_license_url": None,
+    }
+    cfg = load_config()
+    text = build_text(story, cfg.category_by_id(1))
+    assert text == (
+        'Bank raises rates\n\n'
+        '🔗 <a href="https://www.bbc.co.uk/news/a?id=7">bbc.co.uk</a>\n'
+        'Illustration: OSTRACE'
+    )
+    assert build_text({**story, "headline": "Bitcoin falls 5%"}, cfg.category_by_id(1)).endswith(
+        "Illustration: OSTRACE\nNot financial advice."
+    )
+    ai = build_text({**story, "visual_credit": "AI-generated with model"}, cfg.category_by_id(1))
+    assert "AI illustration: OSTRACE" in ai
+
+
+def test_link_cleaning_and_hook_grounding():
+    from app.links import clean_url, display_sources
+    from app.pipeline import grounded_hook
+
+    assert clean_url("https://a.com/x?utm_source=t&id=3&fbclid=z#frag") == "https://a.com/x?id=3"
+    google = {"name": "Reuters", "url": "https://news.google.com/rss/articles/CBMiW0FVX3lxTFB1X3l4"}
+    assert display_sources([google]) == [{"name": "Reuters", "url": google["url"]}]
+    assert display_sources([google, {"name": "x", "url": "https://www.bbc.com/n"}]) == [
+        {"name": "bbc.com", "url": "https://www.bbc.com/n"}
+    ]
+    assert grounded_hook("The truce now runs to 2027", "Truce extended", "extended by six months") == ""
+    assert grounded_hook("Truce extended by six months", "Truce extended by six months", "") == ""
+    assert grounded_hook("Chip export curbs remain unresolved", "Truce extended", "export curbs") != ""
 
 
 def test_visual_attribution_is_included_in_captions():
@@ -1279,7 +1323,7 @@ def test_visual_attribution_is_included_in_captions():
 
     story["visual_type"] = "editorial_illustration"
     story["visual_credit"] = "AI-generated with gemini-image-model"
-    assert "AI-generated editorial illustration, not documentary evidence" in build_text(
+    assert "AI illustration: OSTRACE" in build_text(
         story, load_config().category_by_id(1)
     )
 
